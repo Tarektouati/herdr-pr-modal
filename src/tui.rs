@@ -24,7 +24,7 @@ const FRAME: Duration = Duration::from_millis(80);
 /// tab even after the user switched away.
 enum Msg {
     Tabs(Result<(Vec<TabSeed>, usize), ErrRow>),
-    Resolved(usize, Result<RepoInfo, ErrRow>),
+    Resolved(usize, Result<Resolved, ErrRow>),
     Listing(usize, Result<(Listing, Option<u64>), ErrRow>),
     Marks(usize, HashSet<u64>),
     /// Tab and PR number, so a failure shows on the PR it is about.
@@ -37,6 +37,66 @@ struct Env {
     cfg: Config,
     state_dir: Option<PathBuf>,
     config_path: String,
+}
+
+/// A tab's repo and the config it was resolved with. Reloading the config to
+/// fix one tab must not change the remote under the others.
+type Resolved = (RepoInfo, Arc<Env>);
+
+/// Where to read the config from. Kept to read it again on a retry.
+struct Dirs {
+    config: Option<PathBuf>,
+    state: Option<PathBuf>,
+}
+
+fn load_env(dirs: &Dirs) -> Result<Arc<Env>, ErrRow> {
+    let config_path = dirs
+        .config
+        .as_deref()
+        .map(|d| Config::path(d).display().to_string())
+        .unwrap_or_else(|| "the plugin config.toml".into());
+    let (cfg, _warnings) = Config::load(dirs.config.as_deref()).map_err(|e| ErrRow {
+        message: "invalid config".into(),
+        detail: Some(e),
+        fix: Some("edit the file, then retry".into()),
+    })?;
+    Ok(Arc::new(Env { cfg, state_dir: dirs.state.clone(), config_path }))
+}
+
+/// Read the config and look for repo tabs, at startup and on a retry after a
+/// fatal error. `None` when the config is invalid: `app` shows why.
+fn start(app: &mut App, tx: &Sender<Msg>, dirs: &Dirs, cwd: Option<&str>) -> Option<Arc<Env>> {
+    let env = load_env(dirs).map_err(|e| app.fatal = Some(e)).ok()?;
+    let (tx, cwd) = (tx.clone(), cwd.map(String::from));
+    std::thread::spawn(move || {
+        let _ = tx.send(Msg::Tabs(session::discover_tabs(&SystemRunner, &herdr::bin(), cwd.as_deref())));
+    });
+    Some(env)
+}
+
+/// Repo and config to refresh tab `idx` with. A tab whose repo never resolved
+/// rereads the config, since its fix may be there, and shares it with tabs not
+/// resolved yet. `None` when that config is invalid: `app` shows why.
+fn refresh_env(
+    app: &mut App,
+    idx: usize,
+    resolved: Option<Resolved>,
+    shared: &mut Option<Arc<Env>>,
+    dirs: &Dirs,
+) -> Option<(Option<RepoInfo>, Arc<Env>)> {
+    if let Some((info, env)) = resolved {
+        return Some((Some(info), env));
+    }
+    match load_env(dirs) {
+        Ok(env) => {
+            *shared = Some(env.clone());
+            Some((None, env))
+        }
+        Err(e) => {
+            app.on_resolved(idx, Err(e));
+            None
+        }
+    }
 }
 
 /// Load tab `idx`: resolve its remote first if that hasn't succeeded yet,
@@ -56,7 +116,7 @@ fn spawn_load(
             Some(info) => info,
             None => {
                 let resolved = session::resolve_root(&runner, &root, &env.cfg, &env.config_path);
-                let _ = tx.send(Msg::Resolved(idx, resolved.clone()));
+                let _ = tx.send(Msg::Resolved(idx, resolved.clone().map(|info| (info, env.clone()))));
                 match resolved {
                     Ok(info) => info,
                     Err(_) => return,
@@ -73,7 +133,7 @@ fn spawn_load(
 }
 
 /// Start the first load of the active tab, if it hasn't had one.
-fn start_active(app: &mut App, infos: &[Option<RepoInfo>], tx: &Sender<Msg>, env: &Arc<Env>) {
+fn start_active(app: &mut App, tx: &Sender<Msg>, env: &Arc<Env>) {
     let idx = app.active;
     let tab = app.tab_mut();
     if tab.started {
@@ -81,7 +141,7 @@ fn start_active(app: &mut App, infos: &[Option<RepoInfo>], tx: &Sender<Msg>, env
     }
     tab.started = true;
     tab.loading = true;
-    spawn_load(tx, env, idx, tab.root.clone(), infos.get(idx).cloned().flatten(), false);
+    spawn_load(tx, env, idx, tab.root.clone(), None, false);
 }
 
 fn spawn_open(tx: &Sender<Msg>, env: &Arc<Env>, idx: usize, info: RepoInfo, pr: Pr) {
@@ -120,31 +180,17 @@ fn spinner_frame(elapsed: Duration) -> usize {
 pub fn run_modal() -> std::io::Result<()> {
     let get = |k: &str| std::env::var(k).ok();
     let origin = Origin::from_popup_env(get);
-    let config_dir = get("HERDR_PLUGIN_CONFIG_DIR").map(PathBuf::from);
-    let config_path = config_dir
-        .as_deref()
-        .map(|d| Config::path(d).display().to_string())
-        .unwrap_or_else(|| "the plugin config.toml".into());
-    let mut app = App::new();
-    let cfg = match Config::load(config_dir.as_deref()) {
-        Ok((cfg, _warnings)) => cfg,
-        Err(e) => {
-            app.fatal = Some(ErrRow::new(format!("invalid config: {e}"), None));
-            Config::default()
-        }
+    let dirs = Dirs {
+        config: get("HERDR_PLUGIN_CONFIG_DIR").map(PathBuf::from),
+        state: get("HERDR_PLUGIN_STATE_DIR").map(PathBuf::from),
     };
-    let env = Arc::new(Env { cfg, state_dir: get("HERDR_PLUGIN_STATE_DIR").map(PathBuf::from), config_path });
+    let mut app = App::new();
     let palette = theme::load();
     let (tx, rx) = mpsc::channel::<Msg>();
     // Resolved repo per tab; `None` until its first load resolves it.
-    let mut infos: Vec<Option<RepoInfo>> = Vec::new();
-
-    if app.fatal.is_none() {
-        let (tx, cwd) = (tx.clone(), origin.cwd.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(Msg::Tabs(session::discover_tabs(&SystemRunner, &herdr::bin(), cwd.as_deref())));
-        });
-    }
+    let mut infos: Vec<Option<Resolved>> = Vec::new();
+    // Config for tabs not resolved yet; `None` only while `app.fatal` is set.
+    let mut env = start(&mut app, &tx, &dirs, origin.cwd.as_deref());
 
     let mut terminal = ratatui::init();
     let started = Instant::now();
@@ -159,21 +205,33 @@ pub fn run_modal() -> std::io::Result<()> {
                 && key.kind == KeyEventKind::Press
             {
                 let idx = app.active;
-                let info = infos.get(idx).cloned().flatten();
+                let resolved = infos.get(idx).cloned().flatten();
                 match app.handle_key(key, page) {
                     Action::Quit => return Ok(()),
                     Action::None => {}
-                    Action::SwitchTab(_) => start_active(&mut app, &infos, &tx, &env),
+                    Action::Restart => {
+                        app = App::new();
+                        infos.clear();
+                        env = start(&mut app, &tx, &dirs, origin.cwd.as_deref());
+                    }
+                    Action::SwitchTab(_) => {
+                        if let Some(env) = &env {
+                            start_active(&mut app, &tx, env);
+                        }
+                    }
                     // Also retries a tab whose remote failed to resolve.
                     Action::Refresh => {
-                        if idx < infos.len() {
+                        if idx < infos.len()
+                            && let Some((info, tab_env)) =
+                                refresh_env(&mut app, idx, resolved, &mut env, &dirs)
+                        {
                             let tab = app.tab_mut();
                             tab.begin_refresh();
-                            spawn_load(&tx, &env, idx, tab.root.clone(), info, true);
+                            spawn_load(&tx, &tab_env, idx, tab.root.clone(), info, true);
                         }
                     }
                     Action::Open(i) => {
-                        if let (Some(info), Some(listing)) = (info, &app.tab().listing) {
+                        if let (Some((info, env)), Some(listing)) = (resolved, &app.tab().listing) {
                             let pr = listing.prs[i].clone();
                             app.busy = Some(format!("opening #{} · fetching {}…", pr.number, pr.head_branch));
                             spawn_open(&tx, &env, idx, info, pr);
@@ -181,7 +239,7 @@ pub fn run_modal() -> std::io::Result<()> {
                     }
                     // `App` already marked the PR as loading.
                     Action::Preview(i) | Action::RefreshDetail(i) => {
-                        if let (Some(info), Some(listing)) = (info, &app.tab().listing) {
+                        if let (Some((info, _)), Some(listing)) = (resolved, &app.tab().listing) {
                             spawn_details(&tx, idx, info, listing.prs[i].number);
                         }
                     }
@@ -194,14 +252,17 @@ pub fn run_modal() -> std::io::Result<()> {
                         infos = vec![None; seeds.len()];
                         let tabs = seeds.into_iter().map(|s| Tab::new(s.label, s.root)).collect();
                         app.set_tabs(tabs, active);
-                        start_active(&mut app, &infos, &tx, &env);
+                        if let Some(env) = &env {
+                            start_active(&mut app, &tx, env);
+                        }
                     }
                     Msg::Tabs(Err(e)) => {
                         app.tab_mut().loading = false;
                         app.fatal = Some(e);
                     }
                     Msg::Resolved(idx, result) => {
-                        let label = result.as_ref().map(|info| info.repo.path.clone()).map_err(Clone::clone);
+                        let label =
+                            result.as_ref().map(|(info, _)| info.repo.path.clone()).map_err(Clone::clone);
                         if let (Some(slot), Ok(info)) = (infos.get_mut(idx), result) {
                             *slot = Some(info);
                         }
@@ -232,5 +293,72 @@ mod tests {
     fn spinner_advances_one_frame_every_80_ms() {
         let frame = |ms| spinner_frame(Duration::from_millis(ms));
         assert_eq!([0, 79, 80, 159, 160, 800].map(frame), [0, 0, 1, 1, 2, 10]);
+    }
+
+    #[test]
+    fn a_retry_reads_the_fixed_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let dirs = Dirs { config: Some(dir.path().into()), state: None };
+        std::fs::write(&path, "remote = 3").unwrap();
+        let mut app = App::new();
+        let (tx, _rx) = mpsc::channel();
+        assert!(start(&mut app, &tx, &dirs, None).is_none());
+        let e = app.fatal.expect("the config error is shown");
+        assert_eq!(e.message, "invalid config");
+        assert!(e.detail.unwrap().contains("config.toml"), "names the file to fix");
+
+        std::fs::write(&path, "remote = \"upstream\"").unwrap();
+        let env = load_env(&dirs).unwrap();
+        assert_eq!(env.cfg.remote, "upstream");
+        assert_eq!(env.config_path, path.display().to_string());
+    }
+
+    /// Two tabs, and a config on disk that changed since `shared` was read.
+    fn refresh_setup(on_disk: &str) -> (tempfile::TempDir, Dirs, App, Arc<Env>) {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = Dirs { config: Some(dir.path().into()), state: None };
+        let shared = load_env(&dirs).unwrap();
+        std::fs::write(dir.path().join("config.toml"), on_disk).unwrap();
+        let mut app = App::new();
+        app.set_tabs(vec![Tab::new("one", "/one".into()), Tab::new("two", "/two".into())], 0);
+        (dir, dirs, app, shared)
+    }
+
+    #[test]
+    fn refreshing_a_resolved_tab_keeps_its_own_config() {
+        let (_dir, dirs, mut app, old) = refresh_setup("remote = \"upstream\"");
+        let own = load_env(&Dirs { config: None, state: None }).unwrap();
+        let info = RepoInfo {
+            root: "/one".into(),
+            repo: provider::RepoRef { host: "github.com".into(), path: "a/one".into() },
+            kind: provider::ProviderKind::GitHub,
+        };
+        let mut shared = Some(old.clone());
+        let (got, env) =
+            refresh_env(&mut app, 0, Some((info.clone(), own.clone())), &mut shared, &dirs).unwrap();
+        assert_eq!(got, Some(info));
+        assert!(Arc::ptr_eq(&env, &own));
+        assert!(Arc::ptr_eq(&shared.unwrap(), &old), "config not reread");
+    }
+
+    #[test]
+    fn refreshing_an_unresolved_tab_rereads_and_shares_the_config() {
+        let (_dir, dirs, mut app, old) = refresh_setup("remote = \"upstream\"");
+        let mut shared = Some(old);
+        let (info, env) = refresh_env(&mut app, 0, None, &mut shared, &dirs).unwrap();
+        assert_eq!(info, None);
+        assert_eq!(env.cfg.remote, "upstream");
+        assert!(Arc::ptr_eq(&shared.unwrap(), &env));
+    }
+
+    #[test]
+    fn refreshing_with_a_broken_config_shows_it_on_that_tab_only() {
+        let (_dir, dirs, mut app, old) = refresh_setup("remote = 3");
+        let mut shared = Some(old.clone());
+        assert!(refresh_env(&mut app, 1, None, &mut shared, &dirs).is_none());
+        assert_eq!(app.tabs[1].load_error.as_ref().unwrap().message, "invalid config");
+        assert!(app.fatal.is_none() && app.tabs[0].load_error.is_none());
+        assert!(Arc::ptr_eq(&shared.unwrap(), &old), "the last good config stays");
     }
 }

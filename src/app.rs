@@ -46,6 +46,8 @@ pub enum Action {
     Preview(usize),
     /// Refetch preview details for `listing.prs[i]`.
     RefreshDetail(usize),
+    /// Start over after a fatal error, config included.
+    Restart,
     /// The active tab changed to `tabs[i]`; load it if it never was.
     SwitchTab(usize),
 }
@@ -107,7 +109,7 @@ pub struct App {
     pub active: usize,
     /// First tab shown in the tab bar; the renderer keeps `active` visible.
     pub tab_scroll: usize,
-    /// Unrecoverable (bad config, no repo at all): any key closes.
+    /// Nothing can be shown (bad config, no repo at all): retry or close.
     pub fatal: Option<ErrRow>,
     /// PR being opened; keys are ignored meanwhile.
     pub busy: Option<String>,
@@ -159,7 +161,8 @@ impl App {
         }
         if self.fatal.is_some() {
             return match key.code {
-                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') => Action::Quit,
+                KeyCode::Char('r') | KeyCode::Enter => Action::Restart,
+                KeyCode::Esc | KeyCode::Char('q') => Action::Quit,
                 _ => Action::None,
             };
         }
@@ -596,14 +599,21 @@ mod tests {
     }
 
     #[test]
-    fn busy_ignores_keys_and_fatal_closes_on_esc() {
+    fn busy_ignores_keys_and_fatal_retries_or_closes() {
         let mut a = app();
         a.busy = Some("opening".into());
         assert_eq!(a.handle_key(key(KeyCode::Esc), 10), Action::None);
         let mut f = App::new();
         f.fatal = Some(ErrRow::new("not a git repository", None));
         assert_eq!(f.handle_key(key(KeyCode::Char('j')), 10), Action::None);
-        assert_eq!(f.handle_key(key(KeyCode::Esc), 10), Action::Quit);
+        for (code, want) in [
+            (KeyCode::Char('r'), Action::Restart),
+            (KeyCode::Enter, Action::Restart),
+            (KeyCode::Char('q'), Action::Quit),
+            (KeyCode::Esc, Action::Quit),
+        ] {
+            assert_eq!(f.handle_key(key(code), 10), want, "{code:?}");
+        }
     }
 
     #[test]

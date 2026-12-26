@@ -13,7 +13,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Widget, Wrap};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 pub const HINT: &str = " / press / to filter by number, title, branch or author";
@@ -23,7 +22,6 @@ pub const FOOTER_DETAIL: &str = " scroll j/k/↑↓ · prev/next [ ] · open ent
 pub const FOOTER_FILTER: &str = " type to filter · move ↑↓ · open enter · clear esc";
 pub const FOOTER_ERROR: &str = " retry r/enter · close esc";
 pub const FOOTER_ERROR_TABS: &str = " retry r/enter · repo tab · close esc";
-pub const FOOTER_FATAL: &str = " close esc";
 const BADGE_WIDTH: u16 = 13;
 pub const WORKTREE_MARK: &str = "●";
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -156,7 +154,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     // Footer.
     let footer = if app.fatal.is_some() {
-        FOOTER_FATAL
+        FOOTER_ERROR
     } else if app.tab().load_failed() {
         if multi { FOOTER_ERROR_TABS } else { FOOTER_ERROR }
     } else if app.tab().filtering {
@@ -313,25 +311,6 @@ fn draw_scrollbar(buf: &mut Buffer, area: Rect, total: usize, viewport: usize, s
     }
 }
 
-fn err_line(e: &ErrRow, p: &Palette) -> Line<'static> {
-    let bg = p.panel_bg;
-    let mut spans = vec![
-        Span::styled(" ✗ ", Style::default().fg(p.red).bg(bg).add_modifier(Modifier::BOLD)),
-        Span::styled(e.message.clone(), Style::default().fg(p.text).bg(bg)),
-    ];
-    if let Some(detail) = &e.detail {
-        spans.push(Span::styled(format!(" · {detail}"), Style::default().fg(p.overlay1).bg(bg)));
-    }
-    if let Some(fix) = &e.fix {
-        spans.push(Span::styled(" · fix: ", Style::default().fg(p.overlay0).bg(bg)));
-        spans.push(Span::styled(
-            fix.clone(),
-            Style::default().fg(p.accent).bg(bg).add_modifier(Modifier::BOLD),
-        ));
-    }
-    Line::from(spans)
-}
-
 /// Why something failed and how to fix it, wrapped and indented under a title.
 fn reason_lines(e: &ErrRow, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let st = |fg| Style::default().fg(fg).bg(p.panel_bg);
@@ -369,11 +348,8 @@ fn draw_error_panel(buf: &mut Buffer, body: Rect, title: &str, e: &ErrRow, p: &P
 
 fn draw_body(buf: &mut Buffer, body: Rect, app: &mut App, p: &Palette) {
     let bg = p.panel_bg;
-    let wrap = |lines: Vec<Line<'static>>, buf: &mut Buffer| {
-        Paragraph::new(lines).wrap(Wrap { trim: false }).render(body, buf);
-    };
     if let Some(e) = &app.fatal {
-        wrap(vec![err_line(e, p)], buf);
+        draw_error_panel(buf, body, "couldn't start", e, p);
         return;
     }
     if let Some(e) = app.tab().load_error.as_ref().filter(|_| app.tab().load_failed()) {
@@ -1464,6 +1440,17 @@ mod tests {
         let rows = render(&mut app, 40);
         assert_eq!(rows[5], format!("{:^40}", "⠋ loading open PRs…"));
         assert!(!rows.iter().any(|r| r.contains("retry")), "{rows:#?}");
+    }
+
+    #[test]
+    fn a_startup_failure_shows_the_same_panel() {
+        let mut app = App::new();
+        app.fatal = Some(ErrRow::new("not a git repository: /tmp/x", None));
+        let rows = render_size(&mut app, 80, 12);
+        assert_eq!(rows[3].trim_end(), " ✗ couldn't start");
+        assert_eq!(rows[4].trim_end(), "   not a git repository: /tmp/x");
+        assert_eq!(rows[6].trim_end(), "   [ r retry ]");
+        assert_eq!(rows[11].trim_end(), FOOTER_ERROR);
     }
 
     #[test]
