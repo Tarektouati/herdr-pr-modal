@@ -3,7 +3,7 @@
 use super::{FetchPlan, Provider, ProviderError, ProviderKind, RepoRef, cli_error, plan_for};
 use crate::cmd::Runner;
 use crate::model::{
-    Check, Checks, Ci, Comment, Comments, Listing, Pr, PrDetails, PrMeta, Reviewer, latest_comments,
+    Check, Checks, Ci, Comment, Comments, Listing, Pr, PrDetails, PrMeta, Reviewer, Warning, latest_comments,
     sort_checks,
 };
 use serde::Deserialize;
@@ -327,16 +327,23 @@ impl Provider for GitHub<'_> {
             Ok(out) if out.success => out.stdout.trim().to_string(),
             other => return Err(cli_error("gh", &repo.host, other)),
         };
-        // The search is a nicety (team review requests); never fail on it.
-        let requested: Vec<u64> = requested
-            .ok()
-            .filter(|o| o.success)
-            .and_then(|o| serde_json::from_str::<Vec<GhNumber>>(&o.stdout).ok())
-            .map(|v| v.into_iter().map(|n| n.number).collect())
-            .unwrap_or_default();
+        // The search only adds team review requests; warn, never fail on it.
+        let requested = match requested {
+            Ok(out) if out.success => serde_json::from_str::<Vec<GhNumber>>(&out.stdout)
+                .map_err(|e| ProviderError::new(format!("unexpected gh output: {e}"), None)),
+            other => Err(cli_error("gh", &repo.host, other)),
+        };
+        let mut warnings = Vec::new();
+        let requested: Vec<u64> = match requested {
+            Ok(v) => v.into_iter().map(|n| n.number).collect(),
+            Err(error) => {
+                warnings.push(Warning { what: "team review requests", error });
+                Vec::new()
+            }
+        };
         let prs =
             parse_pr_list(&list.stdout, &viewer, &requested).map_err(|e| ProviderError::new(e, None))?;
-        Ok(Listing { viewer, prs })
+        Ok(Listing { viewer, prs, warnings })
     }
 
     fn fetch_head(&self, pr: &Pr, remote: &str) -> FetchPlan {

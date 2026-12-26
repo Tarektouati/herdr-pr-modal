@@ -55,7 +55,7 @@ mod tests {
     #[test]
     fn respects_ttl_and_isolates_repos() {
         let dir = tempfile::tempdir().unwrap();
-        let listing = Listing { viewer: "me".into(), prs: vec![] };
+        let listing = Listing { viewer: "me".into(), prs: vec![], warnings: vec![] };
         write(dir.path(), "github.com/a/b", &listing, 1000);
         assert_eq!(read(dir.path(), "github.com/a/b", 60, 1030), Some((listing.clone(), 30)));
         assert_eq!(read(dir.path(), "github.com/a/b", 60, 1060), None);

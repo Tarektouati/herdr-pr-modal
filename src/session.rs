@@ -121,7 +121,9 @@ pub fn load(
     }
     let provider = provider::for_kind(info.kind, runner);
     let listing = provider.list_open_prs(&info.repo, &info.root)?;
-    if let Some(dir) = state_dir {
+    // Don't let a partial listing hide its missing parts for the cache's
+    // lifetime.
+    if let Some(dir) = state_dir.filter(|_| listing.warnings.is_empty()) {
         cache::write(dir, &cache_key(info), &listing, now);
     }
     Ok((listing, None))
@@ -196,6 +198,35 @@ mod tests {
         let (tabs, active) = discover_tabs(&r, "herdr", Some("/nx/web")).unwrap();
         assert_eq!(labels(&tabs), ["web"]);
         assert_eq!(active, 0);
+    }
+
+    #[test]
+    fn a_listing_with_warnings_is_not_cached() {
+        let info = RepoInfo {
+            root: "/r".into(),
+            repo: RepoRef { host: "gitlab.com".into(), path: "a/b".into() },
+            kind: ProviderKind::GitLab,
+        };
+        let cfg = Config::default();
+        let dir = tempfile::tempdir().unwrap();
+        for (pipes, warnings, cached) in
+            [(Output::fail("glab: 500 (HTTP 500)"), 1, false), (Output::ok("[]"), 0, true)]
+        {
+            let r = ScriptedRunner::new()
+                .on(
+                    &["glab", "api", "--hostname", "gitlab.com", "user"],
+                    Ok(Output::ok(r#"{"username":"me"}"#)),
+                )
+                .on(&["glab", "mr", "list"], Ok(Output::ok("[]")))
+                .on(
+                    &["glab", "api", "--hostname", "gitlab.com", "projects/a%2Fb/pipelines?per_page=100"],
+                    Ok(pipes),
+                );
+            let (listing, age) = load(&r, &info, &cfg, Some(dir.path()), false).unwrap();
+            assert_eq!((listing.warnings.len(), age), (warnings, None));
+            let hit = cache::read(dir.path(), &cache_key(&info), 60, cache::now_secs());
+            assert_eq!(hit.is_some(), cached);
+        }
     }
 
     #[test]
