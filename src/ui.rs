@@ -283,6 +283,9 @@ fn err_line(e: &ErrRow, p: &Palette) -> Line<'static> {
         Span::styled(" ✗ ", Style::default().fg(p.red).bg(bg).add_modifier(Modifier::BOLD)),
         Span::styled(e.message.clone(), Style::default().fg(p.text).bg(bg)),
     ];
+    if let Some(detail) = &e.detail {
+        spans.push(Span::styled(format!(" · {detail}"), Style::default().fg(p.overlay1).bg(bg)));
+    }
     if let Some(fix) = &e.fix {
         spans.push(Span::styled(" · fix: ", Style::default().fg(p.overlay0).bg(bg)));
         spans.push(Span::styled(
@@ -302,6 +305,9 @@ fn draw_error_panel(buf: &mut Buffer, body: Rect, title: &str, e: &ErrRow, p: &P
         Line::from(vec![Span::styled(" ✗ ", bold(p.red)), Span::styled(title.to_string(), bold(p.text))]),
         Line::styled(format!("   {}", e.message), st(p.text)),
     ];
+    if let Some(detail) = &e.detail {
+        text.push(Line::styled(format!("   {detail}"), st(p.overlay1)));
+    }
     if let Some(fix) = &e.fix {
         text.push(Line::from(vec![
             Span::styled("   fix: ", st(p.overlay0)),
@@ -573,7 +579,8 @@ fn check_symbol(ci: Ci, p: &Palette) -> (&'static str, ratatui::style::Color) {
 
 /// Every row of the preview body, wrapped to `width`: meta, description,
 /// checks and comments. A section that failed shows its error; an error
-/// equal to the meta one (a single failed call) is shown once.
+/// with the meta one's cause (one failed call, or several failing for the
+/// same reason in different words) is shown once.
 pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let bg = p.panel_bg;
     let st = |fg| Style::default().fg(fg).bg(bg);
@@ -588,9 +595,9 @@ pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> V
     let header = |text: String| {
         Line::from(Span::styled(format!(" {text}"), st(p.accent).add_modifier(Modifier::BOLD)))
     };
-    let err = |e: &ProviderError| err_line(&ErrRow::new(e.message.clone(), e.fix.clone()), p);
+    let err = |e: &ProviderError| err_line(&e.clone().into(), p);
     let meta_err = d.meta.as_ref().err();
-    let dup = |e: &ProviderError| meta_err == Some(e);
+    let dup = |e: &ProviderError| meta_err.is_some_and(|m| (&m.message, &m.fix) == (&e.message, &e.fix));
 
     // Meta.
     match &d.meta {
@@ -1341,8 +1348,12 @@ mod tests {
     fn failed_app() -> App {
         let mut app = App::new();
         app.set_tabs(vec![crate::app::Tab::new("web", std::path::PathBuf::from("/r"))], 0);
-        let fix = Some("gh auth login --hostname github.com".into());
-        app.on_listing(0, Err(ErrRow::new("gh is not authenticated for github.com", fix)));
+        let e = ErrRow {
+            message: "gh is not authenticated for github.com".into(),
+            detail: Some("HTTP 401: Bad credentials".into()),
+            fix: Some("gh auth login --hostname github.com".into()),
+        };
+        app.on_listing(0, Err(e));
         app
     }
 
@@ -1355,10 +1366,10 @@ mod tests {
             [
                 " ✗ couldn't load open PRs",
                 "   gh is not authenticated for github.com",
+                "   HTTP 401: Bad credentials",
                 "   fix: gh auth login --hostname github.com",
                 "",
                 "   [ r retry ]",
-                "",
                 "",
             ]
         );
@@ -1560,6 +1571,20 @@ mod tests {
         let t = texts(&detail_lines(Some(&PrDetails::failed(e)), 80, &p));
         assert_eq!(t.iter().filter(|l| l.contains("gh is not installed")).count(), 1, "{t:#?}");
         assert!(t[0].contains("fix: brew install gh"));
+
+        // Same cause, worded differently by each call.
+        let unauth = |detail: &str| ProviderError {
+            message: "glab is not authenticated for gitlab.com".into(),
+            detail: Some(detail.into()),
+            fix: None,
+        };
+        let d = PrDetails {
+            meta: Err(unauth("401 Unauthorized.")),
+            checks: Err(unauth("glab: 401 Unauthorized (HTTP 401)")),
+            comments: Err(unauth("glab: 401 Unauthorized (HTTP 401)")),
+        };
+        let t = texts(&detail_lines(Some(&d), 80, &p));
+        assert_eq!(t.iter().filter(|l| l.contains("not authenticated")).count(), 1, "{t:#?}");
 
         // Partial: meta loaded, comments failed.
         let d = PrDetails {

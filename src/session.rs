@@ -120,8 +120,7 @@ pub fn load(
         return Ok((listing, Some(age)));
     }
     let provider = provider::for_kind(info.kind, runner);
-    let listing =
-        provider.list_open_prs(&info.repo, &info.root).map_err(|e| ErrRow::new(e.message, e.fix))?;
+    let listing = provider.list_open_prs(&info.repo, &info.root)?;
     if let Some(dir) = state_dir {
         cache::write(dir, &cache_key(info), &listing, now);
     }

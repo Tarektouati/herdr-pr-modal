@@ -22,13 +22,14 @@ impl Output {
         Self { success: false, stdout: String::new(), stderr: stderr.to_string() }
     }
 
-    /// First non-empty stderr line, falling back to stdout; used in error rows.
+    /// First non-empty stderr line, falling back to stdout; used in error
+    /// rows. `glab` prints a bare `ERROR` header above the real reason.
     pub fn error_line(&self) -> String {
         self.stderr
             .lines()
             .chain(self.stdout.lines())
             .map(str::trim)
-            .find(|l| !l.is_empty())
+            .find(|l| !l.is_empty() && *l != "ERROR")
             .unwrap_or("command failed with no output")
             .to_string()
     }
@@ -115,5 +116,18 @@ impl Runner for ScriptedRunner {
             Some(i) => script.remove(i).unwrap().1,
             None => Err(RunError::Io(format!("unscripted call: {}", argv.join(" ")))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_line_skips_the_glab_header() {
+        let out = Output::fail("          \n   ERROR  \n          \n  404 Not Found.     \n\n");
+        assert_eq!(out.error_line(), "404 Not Found.");
+        assert_eq!(Output::fail("\n ERROR \n").error_line(), "command failed with no output");
+        assert_eq!(Output::fail("ERROR: boom").error_line(), "ERROR: boom");
     }
 }
