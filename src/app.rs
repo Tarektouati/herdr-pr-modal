@@ -81,8 +81,10 @@ pub struct Tab {
     pub cached_age: Option<u64>,
     /// Load error with no data to show.
     pub load_error: Option<ErrRow>,
-    /// Error shown above the list (failed refresh, failed open).
+    /// Failed refresh, shown above the list until the next refresh.
     pub banner: Option<ErrRow>,
+    /// Failed opens by PR number, each shown on its PR until opened again.
+    pub open_errors: HashMap<u64, ErrRow>,
     pub query: String,
     pub filtering: bool,
     /// Position in `selectable()`.
@@ -166,7 +168,6 @@ impl App {
         }
         let n = self.tabs.len();
         let tab = self.tab_mut();
-        tab.banner = None;
         if matches!(tab.view, View::Detail { .. }) && tab.detail_pr().is_none() {
             // The PR left the listing after a refresh.
             tab.view = View::List;
@@ -232,6 +233,14 @@ impl App {
         }
     }
 
+    /// Opening PR `number` failed; keys work again.
+    pub fn on_open_failed(&mut self, idx: usize, number: u64, e: ErrRow) {
+        self.busy = None;
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.open_errors.insert(number, e);
+        }
+    }
+
     pub fn on_detail(&mut self, idx: usize, number: u64, details: PrDetails) {
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.set_detail(number, details);
@@ -249,6 +258,7 @@ impl Tab {
     pub fn begin_refresh(&mut self) {
         self.loading = true;
         self.load_error = None;
+        self.banner = None;
     }
 
     /// The load failed with nothing to show. Leaves filter mode, so `r`
@@ -310,7 +320,8 @@ impl Tab {
             return;
         };
         let line = rows.iter().position(|r| *r == Row::Pr(pr)).unwrap_or(0);
-        let top = if line > 0 && matches!(rows[line - 1], Row::Header(_)) { line - 1 } else { line };
+        let top =
+            if height > 1 && line > 0 && matches!(rows[line - 1], Row::Header(_)) { line - 1 } else { line };
         if top < self.scroll {
             self.scroll = top;
         } else if line >= self.scroll + height {
@@ -403,7 +414,7 @@ impl Tab {
             KeyCode::Char('G') | KeyCode::End => *scroll = usize::MAX,
             KeyCode::Char('[') => return self.step_detail(-1),
             KeyCode::Char(']') => return self.step_detail(1),
-            KeyCode::Enter => return self.detail_pr().map_or(Action::None, Action::Open),
+            KeyCode::Enter => return self.open(self.detail_pr()),
             KeyCode::Char('r') if !self.details_loading.contains(&number) => {
                 if let Some(i) = self.detail_pr() {
                     self.details_loading.insert(number);
@@ -452,11 +463,26 @@ impl Tab {
         self.details.insert(number, details);
     }
 
-    fn open_selected(&self) -> Action {
-        match self.selected_pr() {
-            Some(i) => Action::Open(i),
-            None => Action::None,
+    fn open_selected(&mut self) -> Action {
+        self.open(self.selected_pr())
+    }
+
+    /// Open `listing.prs[i]`, dropping the error of an earlier try.
+    fn open(&mut self, i: Option<usize>) -> Action {
+        let Some(i) = i else { return Action::None };
+        if let Some(l) = &self.listing {
+            self.open_errors.remove(&l.prs[i].number);
         }
+        Action::Open(i)
+    }
+
+    /// Why the PR on screen (previewed, else selected) failed to open.
+    pub fn open_error(&self) -> Option<(u64, &ErrRow)> {
+        let number = match self.view {
+            View::Detail { number, .. } => number,
+            View::List => self.listing.as_ref()?.prs[self.selected_pr()?].number,
+        };
+        self.open_errors.get(&number).map(|e| (number, e))
     }
 
     /// A fresh listing replaces the old one; keep the selection on the same
@@ -466,6 +492,7 @@ impl Tab {
         self.listing = Some(listing);
         self.cached_age = cached_age;
         self.load_error = None;
+        self.banner = None;
         self.selected = 0;
         if let (Some(number), Some(l)) = (keep, &self.listing) {
             let order = self.selectable();
@@ -601,6 +628,11 @@ mod tests {
         a.tab_mut().selected = 0; // #2 under "mine"
         a.tab_mut().ensure_visible(3);
         assert_eq!(a.tab().scroll, 0);
+        // One row left: the PR wins over its header, on every redraw.
+        for _ in 0..2 {
+            a.tab_mut().ensure_visible(1);
+            assert_eq!(a.tab().scroll, 1);
+        }
     }
 
     // --- Detail view -------------------------------------------------------
@@ -906,6 +938,46 @@ mod tests {
         assert_eq!(a.handle_key(key(KeyCode::Tab), 10), Action::SwitchTab(1));
         assert_eq!(a.handle_key(key(KeyCode::Char('1')), 10), Action::SwitchTab(0));
         assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Refresh);
+    }
+
+    #[test]
+    fn a_failed_refresh_keeps_its_banner_until_retried() {
+        let mut a = app();
+        a.on_listing(0, Err(ErrRow::new("rate limited", None)));
+        for code in [KeyCode::Char('j'), KeyCode::Char('p'), KeyCode::Esc, KeyCode::Char('/'), KeyCode::Esc] {
+            a.handle_key(key(code), 10);
+            assert!(a.tab().banner.is_some(), "{code:?}");
+        }
+        assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::Refresh);
+        a.tab_mut().begin_refresh();
+        assert!(a.tab().banner.is_none());
+    }
+
+    #[test]
+    fn a_failed_open_stays_on_its_pr_until_retried() {
+        let mut a = app();
+        a.busy = Some("opening #2".into());
+        a.on_open_failed(0, 2, ErrRow::new("fetch failed", None));
+        assert!(a.busy.is_none());
+        let shown = |a: &App| a.tab().open_error().map(|(n, _)| n);
+        assert_eq!(shown(&a), Some(2));
+        a.handle_key(key(KeyCode::Char('j')), 10); // #1
+        assert_eq!(shown(&a), None);
+        a.handle_key(key(KeyCode::Char('k')), 10);
+        assert_eq!(shown(&a), Some(2));
+        a.handle_key(key(KeyCode::Char('p')), 10);
+        assert_eq!(shown(&a), Some(2), "in its preview too");
+        a.handle_key(key(KeyCode::Char(']')), 10);
+        assert_eq!(shown(&a), None);
+        a.handle_key(key(KeyCode::Char('[')), 10);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Open(1));
+        assert_eq!(shown(&a), None);
+
+        a.on_open_failed(0, 2, ErrRow::new("fetch failed", None));
+        a.handle_key(key(KeyCode::Esc), 10);
+        assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Open(1), "from the list");
+        assert_eq!(shown(&a), None);
+        a.on_open_failed(5, 2, ErrRow::new("x", None)); // unknown tab: ignored
     }
 
     #[test]

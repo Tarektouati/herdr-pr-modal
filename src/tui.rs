@@ -27,7 +27,8 @@ enum Msg {
     Resolved(usize, Result<RepoInfo, ErrRow>),
     Listing(usize, Result<(Listing, Option<u64>), ErrRow>),
     Marks(usize, HashSet<u64>),
-    Opened(Result<Opened, String>),
+    /// Tab and PR number, so a failure shows on the PR it is about.
+    Opened(usize, u64, Result<Opened, String>),
     /// Preview details for a PR number. Kept in memory only.
     Details(usize, u64, Box<PrDetails>),
 }
@@ -83,7 +84,7 @@ fn start_active(app: &mut App, infos: &[Option<RepoInfo>], tx: &Sender<Msg>, env
     spawn_load(tx, env, idx, tab.root.clone(), infos.get(idx).cloned().flatten(), false);
 }
 
-fn spawn_open(tx: &Sender<Msg>, env: &Arc<Env>, info: RepoInfo, pr: Pr) {
+fn spawn_open(tx: &Sender<Msg>, env: &Arc<Env>, idx: usize, info: RepoInfo, pr: Pr) {
     let (tx, env) = (tx.clone(), env.clone());
     std::thread::spawn(move || {
         let runner = SystemRunner;
@@ -97,7 +98,7 @@ fn spawn_open(tx: &Sender<Msg>, env: &Arc<Env>, info: RepoInfo, pr: Pr) {
             pr: &pr,
             plan: &plan,
         };
-        let _ = tx.send(Msg::Opened(checkout::open_pr(&req)));
+        let _ = tx.send(Msg::Opened(idx, pr.number, checkout::open_pr(&req)));
     });
 }
 
@@ -175,7 +176,7 @@ pub fn run_modal() -> std::io::Result<()> {
                         if let (Some(info), Some(listing)) = (info, &app.tab().listing) {
                             let pr = listing.prs[i].clone();
                             app.busy = Some(format!("opening #{} · fetching {}…", pr.number, pr.head_branch));
-                            spawn_open(&tx, &env, info, pr);
+                            spawn_open(&tx, &env, idx, info, pr);
                         }
                     }
                     // `App` already marked the PR as loading.
@@ -210,10 +211,9 @@ pub fn run_modal() -> std::io::Result<()> {
                     Msg::Marks(idx, marks) => app.on_marks(idx, marks),
                     // Herdr already focused the PR workspace; closing the
                     // popup reveals it.
-                    Msg::Opened(Ok(_)) => return Ok(()),
-                    Msg::Opened(Err(e)) => {
-                        app.busy = None;
-                        app.tab_mut().banner = Some(ErrRow::new(e, None));
+                    Msg::Opened(_, _, Ok(_)) => return Ok(()),
+                    Msg::Opened(idx, number, Err(e)) => {
+                        app.on_open_failed(idx, number, ErrRow::new(e, None));
                     }
                     Msg::Details(idx, number, details) => app.on_detail(idx, number, *details),
                 }

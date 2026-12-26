@@ -256,15 +256,51 @@ fn draw_badge(buf: &mut Buffer, area: Rect, badge: &str, p: &Palette) {
     put(buf, badge_rect.x + (BADGE_WIDTH - bw) / 2, area.y, bw, badge, badge_style);
 }
 
-/// Error banner (failed refresh or open) at the top of `body`; returns the
-/// area left below it.
-fn draw_banner(buf: &mut Buffer, body: Rect, banner: Option<&ErrRow>, p: &Palette) -> Rect {
-    let Some(banner) = banner else { return body };
-    let line = err_line(banner, p);
-    let wrapped = line.width().div_ceil(usize::from(body.width.max(1))).max(1);
-    let lines = u16::try_from(wrapped).unwrap_or(1).min(body.height.saturating_sub(2).max(1));
-    Paragraph::new(line).wrap(Wrap { trim: false }).render(Rect::new(body.x, body.y, body.width, lines), buf);
-    Rect::new(body.x, body.y + lines + 1, body.width, body.height.saturating_sub(lines + 1))
+/// A failure shown above content that is still usable.
+struct Banner<'a> {
+    title: String,
+    err: &'a ErrRow,
+    /// Key that retries, when it does so right now.
+    key: Option<&'static str>,
+}
+
+/// Draw `banners` at the top of `body` and return the area left below them.
+/// Long reasons are cut to keep two content rows; the title row, which has
+/// the retry key, stays.
+fn draw_banners(buf: &mut Buffer, body: Rect, banners: &[Banner], p: &Palette) -> Rect {
+    if banners.is_empty() {
+        return body;
+    }
+    let bold = |fg| Style::default().fg(fg).bg(p.panel_bg).add_modifier(Modifier::BOLD);
+    let mut budget = usize::from(body.height.saturating_sub(3));
+    let mut y = body.y;
+    for (i, b) in banners.iter().enumerate() {
+        if i > 0 && body.bottom() - y <= 2 {
+            break;
+        }
+        let mut title = vec![Span::styled(" ✗ ", bold(p.red)), Span::styled(b.title.clone(), bold(p.text))];
+        if let Some(key) = b.key {
+            title.push(Span::styled(format!("  [ {key} retry ]"), bold(p.accent)));
+        }
+        let mut lines = vec![Line::from(title)];
+        lines.extend(reason_lines(b.err, usize::from(body.width), p));
+        lines.truncate((budget / (banners.len() - i)).max(1));
+        budget = budget.saturating_sub(lines.len());
+        for line in lines {
+            if y < body.bottom() {
+                buf.set_line(body.x, y, &line, body.width);
+                y += 1;
+            }
+        }
+    }
+    if body.bottom() - y > 2 {
+        y += 1;
+    }
+    Rect::new(body.x, y, body.width, body.bottom() - y)
+}
+
+fn open_banner<'a>(open_error: Option<(u64, &'a ErrRow)>) -> Option<Banner<'a>> {
+    open_error.map(|(n, err)| Banner { title: format!("couldn't open #{n}"), err, key: Some("enter") })
 }
 
 fn draw_scrollbar(buf: &mut Buffer, area: Rect, total: usize, viewport: usize, scroll: usize, p: &Palette) {
@@ -296,27 +332,31 @@ fn err_line(e: &ErrRow, p: &Palette) -> Line<'static> {
     Line::from(spans)
 }
 
-/// A failure that leaves nothing else to show: what failed, why, the fix and
-/// the retry key. When space is short the text is cut, never the retry key.
-fn draw_error_panel(buf: &mut Buffer, body: Rect, title: &str, e: &ErrRow, p: &Palette) {
+/// Why something failed and how to fix it, wrapped and indented under a title.
+fn reason_lines(e: &ErrRow, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let st = |fg| Style::default().fg(fg).bg(p.panel_bg);
-    let bold = |fg| st(fg).add_modifier(Modifier::BOLD);
-    let mut text = vec![
-        Line::from(vec![Span::styled(" ✗ ", bold(p.red)), Span::styled(title.to_string(), bold(p.text))]),
-        Line::styled(format!("   {}", e.message), st(p.text)),
-    ];
+    let mut text = vec![Line::styled(format!("   {}", e.message), st(p.text))];
     if let Some(detail) = &e.detail {
         text.push(Line::styled(format!("   {detail}"), st(p.overlay1)));
     }
     if let Some(fix) = &e.fix {
         text.push(Line::from(vec![
             Span::styled("   fix: ", st(p.overlay0)),
-            Span::styled(fix.clone(), bold(p.accent)),
+            Span::styled(fix.clone(), st(p.accent).add_modifier(Modifier::BOLD)),
         ]));
     }
+    text.into_iter().flat_map(|l| wrap_line(l, width, 3)).collect()
+}
+
+/// A failure that leaves nothing else to show: what failed, why, the fix and
+/// the retry key. When space is short the text is cut, never the retry key.
+fn draw_error_panel(buf: &mut Buffer, body: Rect, title: &str, e: &ErrRow, p: &Palette) {
+    let bold = |fg| Style::default().fg(fg).bg(p.panel_bg).add_modifier(Modifier::BOLD);
+    let title = vec![Span::styled(" ✗ ", bold(p.red)), Span::styled(title.to_string(), bold(p.text))];
     let width = usize::from(body.width);
     let height = usize::from(body.height);
-    let mut lines: Vec<Line> = text.into_iter().flat_map(|l| wrap_line(l, width, 3)).collect();
+    let mut lines = wrap_line(Line::from(title), width, 3);
+    lines.extend(reason_lines(e, width, p));
     lines.truncate(height.saturating_sub(1));
     if lines.len() + 2 <= height {
         lines.push(Line::default());
@@ -346,7 +386,14 @@ fn draw_body(buf: &mut Buffer, body: Rect, app: &mut App, p: &Palette) {
         return;
     }
 
-    let area = draw_banner(buf, body, app.tab().banner.as_ref(), p);
+    let tab = app.tab();
+    let refresh = tab.banner.as_ref().map(|err| Banner {
+        title: "couldn't refresh".into(),
+        err,
+        key: (!tab.filtering).then_some("r"), // `r` is text while filtering
+    });
+    let banners: Vec<Banner> = refresh.into_iter().chain(open_banner(tab.open_error())).collect();
+    let area = draw_banners(buf, body, &banners, p);
     if area.height == 0 {
         return;
     }
@@ -536,8 +583,8 @@ fn draw_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     // Body, pre-wrapped so scrolling counts real rows.
     let body = Rect::new(x, area.y + 3, w, area.height.saturating_sub(5));
-    let banner = app.tab().banner.clone();
-    let body = draw_banner(frame.buffer_mut(), body, banner.as_ref(), p);
+    let banner = open_banner(app.tab().open_error());
+    let body = draw_banners(frame.buffer_mut(), body, banner.as_slice(), p);
     if loading && details.is_none() {
         let s = Style::default().fg(p.overlay1).bg(p.panel_bg);
         draw_centered(frame.buffer_mut(), body, &format!("{} loading #{number}…", spinner(app)), s);
@@ -1398,6 +1445,82 @@ mod tests {
         let rows = render_size(&mut failed_app(), 30, 14);
         assert_eq!(rows[4].trim_end(), "   gh is not authenticated for");
         assert_eq!(rows[5].trim_end(), "   github.com");
+    }
+
+    fn app_with_prs() -> App {
+        let pr = |number| crate::model::Pr {
+            number,
+            title: format!("title {number}"),
+            author: "x".into(),
+            head_branch: "b".into(),
+            is_fork: false,
+            is_draft: false,
+            ci: Ci::None,
+            review_requested: false,
+            url: String::new(),
+        };
+        let mut tab = loaded_tab("web", "acme/web");
+        tab.set_listing(crate::model::Listing { viewer: "me".into(), prs: vec![pr(1), pr(2)] }, None);
+        let mut app = App::new();
+        app.set_tabs(vec![tab], 0);
+        app
+    }
+
+    fn has(rows: &[String], text: &str) -> bool {
+        rows.iter().any(|r| r.contains(text))
+    }
+
+    #[test]
+    fn banners_name_the_failure_and_its_retry_key() {
+        let mut app = app_with_prs();
+        app.on_listing(0, Err(ErrRow::new("rate limit reached", Some("wait".into()))));
+        app.on_open_failed(0, 1, ErrRow::new("fetch failed", None));
+        let rows = render_size(&mut app, 80, 20);
+        let body: Vec<&str> = rows[3..12].iter().map(|r| r.trim_end()).collect();
+        assert_eq!(
+            body,
+            [
+                " ✗ couldn't refresh  [ r retry ]",
+                "   rate limit reached",
+                "   fix: wait",
+                " ✗ couldn't open #1  [ enter retry ]",
+                "   fetch failed",
+                "",
+                " others",
+                " #1   title 1  x · b",
+                " #2   title 2  x · b",
+            ]
+        );
+        app.tab_mut().filtering = true;
+        let rows = render_size(&mut app, 80, 20);
+        assert!(has(&rows, "couldn't refresh") && !has(&rows, "[ r retry ]"), "r is text: {rows:#?}");
+        app.tab_mut().filtering = false;
+
+        // The preview shows its own PR's failure only: `r` refetches it.
+        app.tab_mut().view = View::Detail { number: 1, scroll: 0 };
+        let rows = render_size(&mut app, 80, 20);
+        assert!(has(&rows, "couldn't open #1") && !has(&rows, "couldn't refresh"), "{rows:#?}");
+        app.tab_mut().view = View::Detail { number: 2, scroll: 0 };
+        assert!(!has(&render_size(&mut app, 80, 20), "couldn't open"));
+    }
+
+    #[test]
+    fn banners_leave_the_selected_pr_visible_in_a_small_popup() {
+        let mut app = app_with_prs();
+        let long = "reason ".repeat(60);
+        app.on_listing(0, Err(ErrRow::new(long.clone(), None)));
+        app.on_open_failed(0, 1, ErrRow::new(long, None));
+        for h in [10, 12, 16] {
+            let rows = render_size(&mut app, 60, h);
+            for want in ["[ r retry ]", "[ enter retry ]", "title 1"] {
+                assert!(has(&rows, want), "{want} at height {h}: {rows:#?}");
+            }
+        }
+        for h in 7..10 {
+            let rows = render_size(&mut app, 60, h);
+            assert!(has(&rows, "[ r retry ]") && has(&rows, "title 1"), "height {h}: {rows:#?}");
+        }
+        render_size(&mut app, 24, 6); // must not panic
     }
 
     #[test]
