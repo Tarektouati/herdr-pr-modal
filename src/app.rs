@@ -201,7 +201,7 @@ impl App {
                 if single {
                     self.fatal = Some(e);
                 } else {
-                    tab.load_error = Some(e);
+                    tab.fail_load(e);
                 }
             }
         }
@@ -213,7 +213,7 @@ impl App {
         match result {
             Ok((listing, age)) => tab.set_listing(listing, age),
             Err(e) if tab.listing.is_some() => tab.banner = Some(e),
-            Err(e) => tab.load_error = Some(e),
+            Err(e) => tab.fail_load(e),
         }
     }
 
@@ -240,6 +240,18 @@ impl Tab {
     pub fn begin_refresh(&mut self) {
         self.loading = true;
         self.load_error = None;
+    }
+
+    /// The load failed with nothing to show. Leaves filter mode, so `r`
+    /// retries instead of being typed.
+    fn fail_load(&mut self, e: ErrRow) {
+        self.load_error = Some(e);
+        self.filtering = false;
+    }
+
+    /// The error panel is on screen instead of a list.
+    pub fn load_failed(&self) -> bool {
+        self.load_error.is_some() && self.listing.is_none()
     }
 
     pub fn rows(&self) -> Vec<Row> {
@@ -304,6 +316,14 @@ impl Tab {
         let page = page.max(1) as isize;
         if matches!(self.view, View::Detail { .. }) {
             return self.handle_detail_key(key, page);
+        }
+
+        if self.load_failed() && !self.loading {
+            match key.code {
+                KeyCode::Char('r') | KeyCode::Enter => return Action::Refresh,
+                KeyCode::Char('/') => return Action::None, // nothing to filter
+                _ => {}
+            }
         }
 
         if self.filtering {
@@ -843,6 +863,40 @@ mod tests {
         a.on_detail(5, 1, details());
         assert!(a.fatal.is_none());
         assert!(a.tabs.iter().all(|t| t.load_error.is_none() && t.worktree_prs.is_empty()));
+    }
+
+    #[test]
+    fn r_and_enter_retry_a_failed_load() {
+        for code in [KeyCode::Char('r'), KeyCode::Enter] {
+            let mut a = fresh_tabs(1);
+            a.on_listing(0, Err(ErrRow::new("boom", None)));
+            assert_eq!(a.handle_key(key(code), 10), Action::Refresh, "{code:?}");
+            a.tab_mut().begin_refresh();
+            assert_eq!(a.handle_key(key(code), 10), Action::None, "{code:?}: already retrying");
+            a.on_listing(0, Ok((other_listing(), None)));
+            assert!(!a.tab().load_failed());
+        }
+    }
+
+    #[test]
+    fn a_failed_load_leaves_filter_mode_so_r_retries() {
+        let mut a = fresh_tabs(1);
+        a.handle_key(key(KeyCode::Char('/')), 10);
+        a.on_listing(0, Err(ErrRow::new("boom", None)));
+        assert!(!a.tab().filtering);
+        a.handle_key(key(KeyCode::Char('/')), 10);
+        assert!(!a.tab().filtering, "nothing to filter");
+        assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::Refresh);
+        assert_eq!(a.handle_key(key(KeyCode::Esc), 10), Action::Quit);
+    }
+
+    #[test]
+    fn a_failed_tab_can_be_left_and_retried_later() {
+        let mut a = fresh_tabs(2);
+        a.on_resolved(0, Err(ErrRow::new("no 'origin' remote", None)));
+        assert_eq!(a.handle_key(key(KeyCode::Tab), 10), Action::SwitchTab(1));
+        assert_eq!(a.handle_key(key(KeyCode::Char('1')), 10), Action::SwitchTab(0));
+        assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Refresh);
     }
 
     #[test]

@@ -21,6 +21,8 @@ pub const FOOTER: &str = " search / · move j/k/↑↓ · preview p/→ · open 
 pub const FOOTER_TABS: &str = " search / · move j/k/↑↓ · preview p/→ · open enter · repo tab · close esc";
 pub const FOOTER_DETAIL: &str = " scroll j/k/↑↓ · prev/next [ ] · open enter · refresh r · back esc";
 pub const FOOTER_FILTER: &str = " type to filter · move ↑↓ · open enter · clear esc";
+pub const FOOTER_ERROR: &str = " retry r/enter · close esc";
+pub const FOOTER_ERROR_TABS: &str = " retry r/enter · repo tab · close esc";
 pub const FOOTER_FATAL: &str = " close esc";
 const BADGE_WIDTH: u16 = 13;
 pub const WORKTREE_MARK: &str = "●";
@@ -155,6 +157,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, p: &Palette) {
     // Footer.
     let footer = if app.fatal.is_some() {
         FOOTER_FATAL
+    } else if app.tab().load_failed() {
+        if multi { FOOTER_ERROR_TABS } else { FOOTER_ERROR }
     } else if app.tab().filtering {
         FOOTER_FILTER
     } else if multi {
@@ -289,15 +293,45 @@ fn err_line(e: &ErrRow, p: &Palette) -> Line<'static> {
     Line::from(spans)
 }
 
+/// A failure that leaves nothing else to show: what failed, why, the fix and
+/// the retry key. When space is short the text is cut, never the retry key.
+fn draw_error_panel(buf: &mut Buffer, body: Rect, title: &str, e: &ErrRow, p: &Palette) {
+    let st = |fg| Style::default().fg(fg).bg(p.panel_bg);
+    let bold = |fg| st(fg).add_modifier(Modifier::BOLD);
+    let mut text = vec![
+        Line::from(vec![Span::styled(" ✗ ", bold(p.red)), Span::styled(title.to_string(), bold(p.text))]),
+        Line::styled(format!("   {}", e.message), st(p.text)),
+    ];
+    if let Some(fix) = &e.fix {
+        text.push(Line::from(vec![
+            Span::styled("   fix: ", st(p.overlay0)),
+            Span::styled(fix.clone(), bold(p.accent)),
+        ]));
+    }
+    let width = usize::from(body.width);
+    let height = usize::from(body.height);
+    let mut lines: Vec<Line> = text.into_iter().flat_map(|l| wrap_line(l, width, 3)).collect();
+    lines.truncate(height.saturating_sub(1));
+    if lines.len() + 2 <= height {
+        lines.push(Line::default());
+    }
+    lines.push(Line::styled("   [ r retry ]", bold(p.accent)));
+    for (y, line) in (body.y..body.bottom()).zip(&lines) {
+        buf.set_line(body.x, y, line, body.width);
+    }
+}
+
 fn draw_body(buf: &mut Buffer, body: Rect, app: &mut App, p: &Palette) {
     let bg = p.panel_bg;
     let wrap = |lines: Vec<Line<'static>>, buf: &mut Buffer| {
         Paragraph::new(lines).wrap(Wrap { trim: false }).render(body, buf);
     };
-    if let Some(e) =
-        app.fatal.as_ref().or(app.tab().load_error.as_ref().filter(|_| app.tab().listing.is_none()))
-    {
+    if let Some(e) = &app.fatal {
         wrap(vec![err_line(e, p)], buf);
+        return;
+    }
+    if let Some(e) = app.tab().load_error.as_ref().filter(|_| app.tab().load_failed()) {
+        draw_error_panel(buf, body, "couldn't load open PRs", e, p);
         return;
     }
     if app.tab().listing.is_none() {
@@ -1302,6 +1336,57 @@ mod tests {
         for empty in [Rect::new(0, 0, 0, 3), Rect::new(0, 0, 8, 0)] {
             assert_eq!(draw(empty), [blank.as_str(); 3]);
         }
+    }
+
+    fn failed_app() -> App {
+        let mut app = App::new();
+        app.set_tabs(vec![crate::app::Tab::new("web", std::path::PathBuf::from("/r"))], 0);
+        let fix = Some("gh auth login --hostname github.com".into());
+        app.on_listing(0, Err(ErrRow::new("gh is not authenticated for github.com", fix)));
+        app
+    }
+
+    #[test]
+    fn a_failed_load_shows_reason_fix_and_retry() {
+        let rows = render_size(&mut failed_app(), 80, 12);
+        let body: Vec<&str> = rows[3..10].iter().map(|r| r.trim_end()).collect();
+        assert_eq!(
+            body,
+            [
+                " ✗ couldn't load open PRs",
+                "   gh is not authenticated for github.com",
+                "   fix: gh auth login --hostname github.com",
+                "",
+                "   [ r retry ]",
+                "",
+                "",
+            ]
+        );
+        assert_eq!(rows[11].trim_end(), FOOTER_ERROR);
+    }
+
+    #[test]
+    fn retrying_a_failed_load_shows_the_centered_spinner() {
+        let mut app = failed_app();
+        assert!(!spins(&render(&mut app, 40)));
+        let r = crossterm::event::KeyEvent::from(crossterm::event::KeyCode::Char('r'));
+        assert_eq!(app.handle_key(r, 5), crate::app::Action::Refresh);
+        app.tab_mut().begin_refresh();
+        let rows = render(&mut app, 40);
+        assert_eq!(rows[5], format!("{:^40}", "⠋ loading open PRs…"));
+        assert!(!rows.iter().any(|r| r.contains("retry")), "{rows:#?}");
+    }
+
+    #[test]
+    fn the_retry_key_survives_a_small_popup() {
+        for (w, h) in [(24, 6), (24, 8), (30, 10), (200, 7)] {
+            let rows = render_size(&mut failed_app(), w, h);
+            assert!(rows.iter().any(|r| r.contains("[ r retry ]")), "{w}x{h}: {rows:#?}");
+        }
+        // Wrapped text keeps its indent.
+        let rows = render_size(&mut failed_app(), 30, 14);
+        assert_eq!(rows[4].trim_end(), "   gh is not authenticated for");
+        assert_eq!(rows[5].trim_end(), "   github.com");
     }
 
     #[test]
