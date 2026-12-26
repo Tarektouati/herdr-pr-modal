@@ -64,7 +64,7 @@ fn gh_fixture_parses_every_field() {
 #[test]
 fn gh_fixture_groups() {
     let prs = github::parse_pr_list(GH, "williammartin", &[14474]).unwrap();
-    let listing = herdr_pr_modal::model::Listing { viewer: "williammartin".into(), prs };
+    let listing = herdr_pr_modal::model::Listing { viewer: "williammartin".into(), prs, warnings: vec![] };
     let groups: Vec<(Group, Vec<u64>)> = grouped(&listing, "")
         .into_iter()
         .map(|(g, ix)| (g, ix.into_iter().map(|i| listing.prs[i].number).collect()))
@@ -81,7 +81,7 @@ fn gh_fixture_groups() {
 
 #[test]
 fn glab_fixture_parses_forks_drafts_reviewers_and_ci() {
-    let ci = gitlab::parse_pipelines(GL_PIPES);
+    let ci = gitlab::parse_pipelines(GL_PIPES).unwrap();
     let mrs = gitlab::parse_mr_list(GL_MRS, "GitLabDuo", &ci).unwrap();
     assert_eq!(mrs.len(), 5);
 
@@ -202,6 +202,76 @@ fn fetch_refs_per_provider() {
     assert_eq!(plan.source_ref, "refs/merge-requests/3957/head");
     // Slug capped at 40 chars.
     assert_eq!(plan.local_branch, "pr/3957-fix-issue-list-output-enum-and-changelog");
+}
+
+/// What is missing from a listing, with the reason.
+fn warnings(listing: &herdr_pr_modal::model::Listing) -> Vec<(&str, &str)> {
+    listing.warnings.iter().map(|w| (w.what, w.error.message.as_str())).collect()
+}
+
+#[test]
+fn github_failed_review_search_warns_but_lists() {
+    for (search, reason) in [
+        (Output::fail("HTTP 502: Bad Gateway"), "github.com had a server error (HTTP 502)"),
+        (Output::ok("<html>"), "unexpected gh output: expected value at line 1 column 1"),
+    ] {
+        let list = ["gh", "pr", "list", "-R", "github.com/a/b", "--state", "open", "--limit", "200"];
+        let with = |flag| [&list[..], &[flag]].concat();
+        let runner = ScriptedRunner::new()
+            .on(&["gh", "api"], Ok(Output::ok("me\n")))
+            .on(&with("--json"), Ok(Output::ok(GH)))
+            .on(&with("--search"), Ok(search));
+        let listing =
+            GitHub { runner: &runner }.list_open_prs(&repo("github.com", "a/b"), Path::new("/r")).unwrap();
+        assert_eq!(listing.prs.len(), 7);
+        assert_eq!(warnings(&listing), [("team review requests", reason)]);
+    }
+}
+
+#[test]
+fn gitlab_failed_pipelines_warn_unless_refused() {
+    let server = "gitlab.corp had a server error (HTTP 500)";
+    let cases = [
+        (Output::fail("glab: 500 Internal Server Error (HTTP 500)"), Some(server)),
+        (Output::ok("{}"), Some("unexpected glab output: ")),
+        // CI may be disabled for the project: a retry can't help.
+        (Output::fail("glab: 403 Forbidden (HTTP 403)"), None),
+        (Output::fail("glab: 404 Not Found (HTTP 404)"), None),
+        (Output::ok("[]"), None),
+    ];
+    for (pipes, want) in cases {
+        let runner = ScriptedRunner::new()
+            .on(&glab_api("user"), Ok(Output::ok(r#"{"username":"me"}"#)))
+            .on(&["glab", "mr", "list"], Ok(Output::ok(GL_MRS)))
+            .on(&glab_api("projects/a%2Fb/pipelines?per_page=100"), Ok(pipes.clone()));
+        let listing =
+            GitLab { runner: &runner }.list_open_prs(&repo("gitlab.corp", "a/b"), Path::new("/r")).unwrap();
+        assert_eq!(listing.prs.len(), 5);
+        let got = warnings(&listing);
+        assert_eq!(got.len(), usize::from(want.is_some()), "{pipes:?}: {got:?}");
+        if let Some(want) = want {
+            assert!(got[0].0 == "CI status" && got[0].1.starts_with(want), "{got:?}");
+        }
+    }
+}
+
+#[test]
+fn gitlab_preview_hides_refused_pipelines_only() {
+    for (status, silent) in [("403 Forbidden", true), ("404 Not Found", true), ("500 Oops", false)] {
+        let code = &status[..3];
+        let runner = ScriptedRunner::new()
+            .on(&["glab", "mr", "view"], Ok(Output::ok(GL_VIEW)))
+            .on(
+                &glab_api("projects/a%2Fb/merge_requests/1/notes?sort=desc&per_page=100"),
+                Ok(Output::ok(GL_NOTES)),
+            )
+            .on(
+                &glab_api("projects/a%2Fb/merge_requests/1/pipelines"),
+                Ok(Output::fail(&format!("glab: {status} (HTTP {code})"))),
+            );
+        let d = GitLab { runner: &runner }.pr_details(&repo("gitlab.corp", "a/b"), Path::new("/r"), 1);
+        assert_eq!(d.checks.is_ok_and(|c| c == Checks::default()), silent, "{status}");
+    }
 }
 
 // ---------------------------------------------------------------------------

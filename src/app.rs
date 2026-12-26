@@ -538,6 +538,7 @@ mod tests {
             Listing {
                 viewer: "me".into(),
                 prs: vec![pr(1, "x", "alpha"), pr(2, "me", "beta"), pr(3, "y", "gamma")],
+                warnings: vec![],
             },
             None,
         );
@@ -622,7 +623,11 @@ mod tests {
         a.handle_key(key(KeyCode::Char('j')), 10); // → #1
         assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::Refresh);
         a.tab_mut().set_listing(
-            Listing { viewer: "me".into(), prs: vec![pr(9, "z", "new"), pr(1, "x", "alpha")] },
+            Listing {
+                viewer: "me".into(),
+                prs: vec![pr(9, "z", "new"), pr(1, "x", "alpha")],
+                warnings: vec![],
+            },
             None,
         );
         assert_eq!(a.tab().selected_pr().map(|i| a.tab().listing.as_ref().unwrap().prs[i].number), Some(1));
@@ -780,13 +785,17 @@ mod tests {
             Listing {
                 viewer: "me".into(),
                 prs: vec![pr(9, "z", "new"), pr(3, "y", "gamma"), pr(2, "me", "beta")],
+                warnings: vec![],
             },
             None,
         );
         assert_eq!(a.tab().detail_pr(), Some(2));
         assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Open(2));
         // The PR was closed upstream: the next key falls back to the list.
-        a.tab_mut().set_listing(Listing { viewer: "me".into(), prs: vec![pr(9, "z", "new")] }, None);
+        a.tab_mut().set_listing(
+            Listing { viewer: "me".into(), prs: vec![pr(9, "z", "new")], warnings: vec![] },
+            None,
+        );
         assert_eq!(a.tab().detail_pr(), None);
         a.handle_key(key(KeyCode::Char('j')), 10);
         assert_eq!(a.tab().view, View::List);
@@ -871,7 +880,7 @@ mod tests {
     }
 
     fn other_listing() -> Listing {
-        Listing { viewer: "me".into(), prs: vec![pr(7, "z", "other")] }
+        Listing { viewer: "me".into(), prs: vec![pr(7, "z", "other")], warnings: vec![] }
     }
 
     fn fresh_tabs(n: usize) -> App {

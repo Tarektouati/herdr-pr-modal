@@ -255,7 +255,11 @@ fn worktree_marks_and_repo_resolution() {
             kind: ProviderKind::GitHub
         }
     );
-    let listing = Listing { viewer: "a".into(), prs: vec![pr(3, "feature", false), pr(8, "other", false)] };
+    let listing = Listing {
+        viewer: "a".into(),
+        prs: vec![pr(3, "feature", false), pr(8, "other", false)],
+        warnings: vec![],
+    };
     let marks = session::worktree_marks(&runner, &info, &Config::default(), &listing);
     assert_eq!(marks.into_iter().collect::<Vec<_>>(), [3]);
 }
