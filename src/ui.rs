@@ -24,6 +24,7 @@ pub const FOOTER_FILTER: &str = " type to filter · move ↑↓ · open enter ·
 pub const FOOTER_FATAL: &str = " close esc";
 const BADGE_WIDTH: u16 = 13;
 pub const WORKTREE_MARK: &str = "●";
+const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// Body viewport height for a frame of `area` (rows 3 .. h-2).
 pub fn body_height(area: Rect) -> usize {
@@ -55,6 +56,20 @@ fn put(buf: &mut Buffer, x: u16, y: u16, max: u16, text: &str, style: Style) {
     buf.set_stringn(x, y, text, usize::from(max), style);
 }
 
+fn spinner(app: &App) -> &'static str {
+    SPINNER[app.spinner % SPINNER.len()]
+}
+
+/// One line of `text` in the middle of `area`, cut to its width.
+fn draw_centered(buf: &mut Buffer, area: Rect, text: &str, style: Style) {
+    if area.is_empty() {
+        return;
+    }
+    let text = truncate(text, usize::from(area.width));
+    let x = area.x + (area.width - text.width() as u16) / 2;
+    put(buf, x, area.y + (area.height - 1) / 2, area.width, &text, style);
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, p: &Palette) {
     let area = frame.area();
     let base = Style::default().fg(p.text).bg(p.panel_bg);
@@ -77,7 +92,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, p: &Palette) {
     let title_style = base.add_modifier(Modifier::BOLD);
     let dim = Style::default().fg(p.overlay0).bg(p.panel_bg);
     let status = if app.tab().loading && app.tab().listing.is_some() {
-        Some(" · refreshing…".to_string())
+        Some(format!(" · {} refreshing…", spinner(app)))
     } else {
         app.tab().cached_age.map(|age| format!(" · cached {age}s"))
     };
@@ -119,7 +134,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, p: &Palette) {
             x,
             hy,
             w,
-            &format!(" ⟳ {busy}"),
+            &format!(" {} {busy}", spinner(app)),
             Style::default().fg(p.accent).bg(p.panel_bg),
         );
     } else if app.tab().filtering {
@@ -287,7 +302,7 @@ fn draw_body(buf: &mut Buffer, body: Rect, app: &mut App, p: &Palette) {
     }
     if app.tab().listing.is_none() {
         let s = Style::default().fg(p.overlay1).bg(bg);
-        wrap(vec![Line::styled(" loading open PRs…", s)], buf);
+        draw_centered(buf, body, &format!("{} loading open PRs…", spinner(app)), s);
         return;
     }
 
@@ -450,11 +465,21 @@ fn draw_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
 
     // Row 0: `#123 title`, fetch status, badge.
     let title_style = base.add_modifier(Modifier::BOLD);
-    let mut title = vec![Span::styled(format!("#{} {}", pr.number, pr.title), title_style)];
-    if loading {
-        title.push(Span::styled(if details.is_some() { " · refreshing…" } else { " · loading…" }, dim));
+    let title_w = w.saturating_sub(BADGE_WIDTH + 1);
+    let num = format!("#{}", pr.number);
+    let room = usize::from(title_w).saturating_sub(num.width());
+    let mut status = String::new();
+    if loading && details.is_some() {
+        status = format!(" · {} refreshing…", spinner(app));
+        if status.width() > room {
+            status = format!(" · {}", spinner(app));
+        }
     }
-    frame.buffer_mut().set_line(x, area.y, &Line::from(title), w.saturating_sub(BADGE_WIDTH + 1));
+    // Only the title is cut, so the number and the refresh status stay visible.
+    let title = truncate(&pr.title, room.saturating_sub(status.width() + 1));
+    let title = if title.is_empty() { num } else { format!("{num} {title}") };
+    let title = Line::from(vec![Span::styled(title, title_style), Span::styled(status, dim)]);
+    frame.buffer_mut().set_line(x, area.y, &title, title_w);
     draw_badge(frame.buffer_mut(), area, " esc back ", p);
 
     // Row 1: progress of an Enter, otherwise the PR's URL (author and
@@ -462,7 +487,7 @@ fn draw_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
     let hy = area.y + 1;
     if let Some(busy) = &app.busy {
         let s = Style::default().fg(p.accent).bg(p.panel_bg);
-        put(frame.buffer_mut(), x, hy, w, &format!(" ⟳ {busy}"), s);
+        put(frame.buffer_mut(), x, hy, w, &format!(" {} {busy}", spinner(app)), s);
     } else if !pr.url.is_empty() {
         put(frame.buffer_mut(), x, hy, w, &format!(" {}", pr.url), dim);
     } else {
@@ -473,12 +498,15 @@ fn draw_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
     let body = Rect::new(x, area.y + 3, w, area.height.saturating_sub(5));
     let banner = app.tab().banner.clone();
     let body = draw_banner(frame.buffer_mut(), body, banner.as_ref(), p);
-    if body.height > 0 {
+    if loading && details.is_none() {
+        let s = Style::default().fg(p.overlay1).bg(p.panel_bg);
+        draw_centered(frame.buffer_mut(), body, &format!("{} loading #{number}…", spinner(app)), s);
+    } else if body.height > 0 {
         let viewport = usize::from(body.height);
-        let mut lines = detail_lines(pr.number, details, loading, usize::from(body.width), p);
+        let mut lines = detail_lines(details, usize::from(body.width), p);
         let needs_bar = lines.len() > viewport;
         if needs_bar {
-            lines = detail_lines(pr.number, details, loading, usize::from(body.width - 1), p);
+            lines = detail_lines(details, usize::from(body.width - 1), p);
         }
         let text_w = if needs_bar { body.width - 1 } else { body.width };
         let scroll = scroll.min(lines.len().saturating_sub(viewport));
@@ -512,18 +540,11 @@ fn check_symbol(ci: Ci, p: &Palette) -> (&'static str, ratatui::style::Color) {
 /// Every row of the preview body, wrapped to `width`: meta, description,
 /// checks and comments. A section that failed shows its error; an error
 /// equal to the meta one (a single failed call) is shown once.
-pub fn detail_lines(
-    number: u64,
-    details: Option<&PrDetails>,
-    loading: bool,
-    width: usize,
-    p: &Palette,
-) -> Vec<Line<'static>> {
+pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> Vec<Line<'static>> {
     let bg = p.panel_bg;
     let st = |fg| Style::default().fg(fg).bg(bg);
     let Some(d) = details else {
-        let msg = if loading { format!(" loading #{number}…") } else { " no details".into() };
-        return vec![Line::styled(msg, st(p.overlay1))];
+        return vec![Line::styled(" no details", st(p.overlay1))];
     };
     let mut out: Vec<Line<'static>> = Vec::new();
     let push = |line: Line<'static>, indent: usize, out: &mut Vec<Line<'static>>| {
@@ -1067,7 +1088,11 @@ mod tests {
     }
 
     fn render(app: &mut App, width: u16) -> Vec<String> {
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 10)).unwrap();
+        render_size(app, width, 10)
+    }
+
+    fn render_size(app: &mut App, width: u16, height: u16) -> Vec<String> {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         term.draw(|f| draw(f, app, &Palette::catppuccin())).unwrap();
         let buf = term.backend().buffer().clone();
         (0..buf.area.height)
@@ -1107,6 +1132,176 @@ mod tests {
     #[test]
     fn tabbed_footer_is_no_wider_than_the_plain_one() {
         assert!(FOOTER_TABS.width() <= FOOTER.width(), "{} > {}", FOOTER_TABS.width(), FOOTER.width());
+    }
+
+    // --- Spinner -----------------------------------------------------------
+
+    fn spins(rows: &[String]) -> bool {
+        rows.iter().any(|r| SPINNER.iter().any(|s| r.contains(s)))
+    }
+
+    /// One tab listing PR #42 with a title of `title_len` characters.
+    fn app_with_pr(title_len: usize) -> App {
+        let pr = crate::model::Pr {
+            number: 42,
+            title: "t".repeat(title_len),
+            author: "alice".into(),
+            head_branch: "feat/x".into(),
+            is_fork: false,
+            is_draft: false,
+            ci: Ci::None,
+            review_requested: false,
+            url: String::new(),
+        };
+        let mut tab = loaded_tab("web", "acme/web");
+        tab.set_listing(crate::model::Listing { viewer: "me".into(), prs: vec![pr] }, None);
+        let mut app = App::new();
+        app.set_tabs(vec![tab], 0);
+        app
+    }
+
+    /// The same, with #42's preview open and being fetched.
+    fn app_loading_preview(title_len: usize) -> App {
+        let mut app = app_with_pr(title_len);
+        app.tab_mut().view = View::Detail { number: 42, scroll: 0 };
+        app.tab_mut().details_loading.insert(42);
+        app
+    }
+
+    fn failed_details() -> PrDetails {
+        PrDetails::failed(ProviderError::new("boom", None))
+    }
+
+    #[test]
+    fn first_loads_show_a_centered_spinner() {
+        // 40x10: the body is rows 3-7, so its middle is row 5.
+        let rows = render(&mut App::new(), 40);
+        assert_eq!(rows[5], format!("{:^40}", "⠋ loading open PRs…"));
+        assert_eq!(rows.iter().filter(|r| r.contains("loading")).count(), 1, "{rows:#?}");
+
+        let rows = render(&mut app_loading_preview(5), 40);
+        assert_eq!(rows[5], format!("{:^40}", "⠋ loading #42…"));
+        assert_eq!(rows.iter().filter(|r| r.contains("loading")).count(), 1, "{rows:#?}");
+    }
+
+    #[test]
+    fn refreshes_and_opening_show_an_inline_spinner() {
+        let mut app = app_with_pr(5);
+        app.tab_mut().loading = true;
+        let rows = render(&mut app, 80);
+        assert!(rows[0].starts_with("open PRs · acme/web · ⠋ refreshing…"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("#42")), "the list stays: {rows:#?}");
+
+        // With several repos the status sits on the hint row.
+        app.set_tabs(vec![loaded_tab("api", "acme/api"), loaded_tab("web", "acme/web")], 0);
+        app.tab_mut().loading = true;
+        let rows = render(&mut app, 100);
+        assert!(rows[1].ends_with("acme/api · ⠋ refreshing… "), "{}", rows[1]);
+
+        // A long PR title doesn't push the preview's status off the row.
+        for (len, title) in [(5, "#42 ttttt · ⠋ refreshing…"), (200, "tt… · ⠋ refreshing…")] {
+            let mut app = app_loading_preview(len);
+            app.tab_mut().details.insert(42, failed_details());
+            let rows = render(&mut app, 60);
+            assert!(rows[0].contains(title), "{}", rows[0]);
+            assert!(rows[0].contains("esc back"), "{}", rows[0]);
+            assert!(rows.iter().any(|r| r.contains("boom")), "the preview stays: {rows:#?}");
+        }
+
+        for mut app in [app_with_pr(5), app_loading_preview(5)] {
+            app.busy = Some("opening #42 · fetching feat/x…".into());
+            let rows = render(&mut app, 60);
+            assert_eq!(rows[1].trim_end(), " ⠋ opening #42 · fetching feat/x…");
+        }
+    }
+
+    #[test]
+    fn a_narrow_refreshing_preview_keeps_the_pr_number() {
+        let mut app = app_loading_preview(200);
+        app.tab_mut().details.insert(42, failed_details());
+        for width in 24..=60 {
+            let rows = render(&mut app, width);
+            assert!(rows[0].starts_with("#42 ") && rows[0].contains(" · ⠋ "), "{width}: {}", rows[0]);
+        }
+        for (width, title) in [(24, "#42 t… · ⠋ "), (33, "#42 · ⠋ refreshing… ")] {
+            let rows = render(&mut app, width);
+            assert!(rows[0].starts_with(title), "{width}: {}", rows[0]);
+        }
+    }
+
+    #[test]
+    fn spinner_cycles_through_its_frames() {
+        let mut app = App::new();
+        let mut frame = |n| {
+            app.spinner = n;
+            render(&mut app, 40)[5].trim_start().chars().next().unwrap()
+        };
+        assert_eq!((0..10).map(&mut frame).collect::<String>(), SPINNER.concat());
+        assert_eq!((frame(10), frame(usize::MAX)), ('⠋', '⠴'), "wraps");
+    }
+
+    #[test]
+    fn spinner_goes_away_when_data_or_an_error_arrives() {
+        let listing = || app_with_pr(5).tabs.remove(0).listing.unwrap();
+        let error = || Err(ErrRow::new("boom", None));
+        // First load, then a refresh, each ending in data or an error.
+        for (mut app, result, want) in [
+            (App::new(), Ok((listing(), None)), "#42"),
+            (App::new(), error(), "boom"),
+            (app_with_pr(5), Ok((listing(), None)), "#42"),
+            (app_with_pr(5), error(), "boom"),
+        ] {
+            app.tab_mut().loading = true;
+            assert!(spins(&render(&mut app, 60)));
+            app.on_listing(0, result);
+            let rows = render(&mut app, 60);
+            assert!(!spins(&rows) && rows.iter().any(|r| r.contains(want)), "{want}: {rows:#?}");
+        }
+
+        for refresh in [false, true] {
+            for (details, want) in
+                [(failed_details(), "boom"), (PrDetails { meta: Ok(meta()), ..failed_details() }, "alice")]
+            {
+                let mut app = app_loading_preview(5);
+                if refresh {
+                    app.tab_mut().details.insert(42, failed_details());
+                }
+                assert!(spins(&render(&mut app, 60)));
+                app.on_detail(0, 42, details);
+                let rows = render(&mut app, 60);
+                assert!(!spins(&rows) && rows.iter().any(|r| r.contains(want)), "{want}: {rows:#?}");
+            }
+        }
+    }
+
+    #[test]
+    fn loading_states_survive_a_narrow_popup() {
+        let mut refreshing = app_with_pr(50);
+        refreshing.tab_mut().loading = true;
+        let mut detail_refreshing = app_loading_preview(50);
+        detail_refreshing.tab_mut().details.insert(42, failed_details());
+        let mut opening = app_with_pr(50);
+        opening.busy = Some("opening #42 · fetching feat/x…".into());
+        for mut app in [App::new(), app_loading_preview(50), refreshing, detail_refreshing, opening] {
+            for (w, h) in [(1, 1), (10, 3), (23, 10), (24, 5), (24, 6), (24, 10)] {
+                render_size(&mut app, w, h);
+            }
+        }
+        assert_eq!(render_size(&mut App::new(), 24, 6)[3], format!("{:^24}", "⠋ loading open PRs…"));
+    }
+
+    #[test]
+    fn centered_text_is_cut_to_its_area() {
+        let draw = |area: Rect| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 8, 3));
+            draw_centered(&mut buf, area, "⠋ loading", Style::default());
+            (0..3).map(|y| (0..8).map(|x| buf[(x, y)].symbol()).collect()).collect::<Vec<String>>()
+        };
+        let blank = " ".repeat(8);
+        assert_eq!(draw(Rect::new(1, 0, 6, 3)), [blank.as_str(), " ⠋ loa… ", &blank]);
+        for empty in [Rect::new(0, 0, 0, 3), Rect::new(0, 0, 8, 0)] {
+            assert_eq!(draw(empty), [blank.as_str(); 3]);
+        }
     }
 
     #[test]
@@ -1239,7 +1434,7 @@ mod tests {
                 more_unknown: false,
             }),
         };
-        let lines = detail_lines(7, Some(&d), false, 60, &p);
+        let lines = detail_lines(Some(&d), 60, &p);
         let t = texts(&lines);
         for want in [
             " author   alice · feat/x → main · draft",
@@ -1260,7 +1455,7 @@ mod tests {
         }
         assert!(!t.iter().any(|l| l.contains("template")));
         for narrow in [24, 12] {
-            let lines = detail_lines(7, Some(&d), false, narrow, &p);
+            let lines = detail_lines(Some(&d), narrow, &p);
             assert!(lines.iter().all(|l| l.width() <= narrow), "{:#?}", texts(&lines));
         }
 
@@ -1269,7 +1464,7 @@ mod tests {
         if let Ok(c) = &mut d.checks {
             c.more_unknown = true;
         }
-        let t = texts(&detail_lines(7, Some(&d), false, 60, &p));
+        let t = texts(&detail_lines(Some(&d), 60, &p));
         assert!(t.iter().any(|l| l == " checks (1+)"), "{t:#?}");
     }
 
@@ -1277,7 +1472,7 @@ mod tests {
     fn detail_errors_render_inline_and_once() {
         let p = Palette::catppuccin();
         let e = ProviderError::new("gh is not installed", Some("brew install gh".into()));
-        let t = texts(&detail_lines(7, Some(&PrDetails::failed(e)), false, 80, &p));
+        let t = texts(&detail_lines(Some(&PrDetails::failed(e)), 80, &p));
         assert_eq!(t.iter().filter(|l| l.contains("gh is not installed")).count(), 1, "{t:#?}");
         assert!(t[0].contains("fix: brew install gh"));
 
@@ -1287,15 +1482,9 @@ mod tests {
             checks: Ok(Checks::default()),
             comments: Err(ProviderError::new("glab is not authenticated for gitlab.com", None)),
         };
-        let t = texts(&detail_lines(7, Some(&d), false, 80, &p));
+        let t = texts(&detail_lines(Some(&d), 80, &p));
         let at = t.iter().position(|l| l == " comments").expect("comments header");
         assert!(t[at + 1].contains("glab is not authenticated"), "{t:#?}");
         assert!(t.iter().any(|l| l == " no checks reported"));
-    }
-
-    #[test]
-    fn detail_loading_row() {
-        let p = Palette::catppuccin();
-        assert_eq!(texts(&detail_lines(42, None, true, 80, &p)), [" loading #42…"]);
     }
 }

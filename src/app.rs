@@ -100,6 +100,8 @@ pub struct App {
     pub fatal: Option<ErrRow>,
     /// PR being opened; keys are ignored meanwhile.
     pub busy: Option<String>,
+    /// Spinner animation frame, set by the event loop from elapsed time.
+    pub spinner: usize,
 }
 
 impl Default for App {
@@ -116,6 +118,7 @@ impl App {
             tab_scroll: 0,
             fatal: None,
             busy: None,
+            spinner: 0,
         }
     }
 

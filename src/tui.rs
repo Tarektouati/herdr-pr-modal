@@ -15,7 +15,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// One spinner frame, and the longest wait between two redraws.
+const FRAME: Duration = Duration::from_millis(80);
 
 /// Per-repo messages carry their tab index, so results land in the right
 /// tab even after the user switched away.
@@ -107,6 +110,12 @@ fn spawn_details(tx: &Sender<Msg>, idx: usize, info: RepoInfo, number: u64) {
     });
 }
 
+/// Spinner frame for the time since the popup opened. Time-based, so extra
+/// redraws (a held key) don't speed the animation up.
+fn spinner_frame(elapsed: Duration) -> usize {
+    (elapsed.as_millis() / FRAME.as_millis()) as usize
+}
+
 pub fn run_modal() -> std::io::Result<()> {
     let get = |k: &str| std::env::var(k).ok();
     let origin = Origin::from_popup_env(get);
@@ -137,12 +146,14 @@ pub fn run_modal() -> std::io::Result<()> {
     }
 
     let mut terminal = ratatui::init();
+    let started = Instant::now();
     let result = (|| -> std::io::Result<()> {
         loop {
+            app.spinner = spinner_frame(started.elapsed());
             terminal.draw(|f| ui::draw(f, &mut app, &palette))?;
             let page = ui::body_height(terminal.size()?.into());
 
-            if event::poll(Duration::from_millis(80))?
+            if event::poll(FRAME)?
                 && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
             {
@@ -211,4 +222,15 @@ pub fn run_modal() -> std::io::Result<()> {
     })();
     ratatui::restore();
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spinner_advances_one_frame_every_80_ms() {
+        let frame = |ms| spinner_frame(Duration::from_millis(ms));
+        assert_eq!([0, 79, 80, 159, 160, 800].map(frame), [0, 0, 1, 1, 2, 10]);
+    }
 }
