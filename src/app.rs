@@ -1,20 +1,29 @@
 //! Modal state and key handling, independent of the terminal.
 
 use crate::model::{Group, Listing, PrDetails, grouped};
+use crate::provider::ProviderError;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-/// One error line for the modal: what failed and the command that fixes it.
+/// One error for the modal: what failed and the command that fixes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrRow {
     pub message: String,
+    /// The CLI's own words, when `message` is our summary of them.
+    pub detail: Option<String>,
     pub fix: Option<String>,
 }
 
 impl ErrRow {
     pub fn new(message: impl Into<String>, fix: Option<String>) -> Self {
-        Self { message: message.into(), fix }
+        Self { message: message.into(), detail: None, fix }
+    }
+}
+
+impl From<ProviderError> for ErrRow {
+    fn from(e: ProviderError) -> Self {
+        Self { message: e.message, detail: e.detail, fix: e.fix }
     }
 }
 

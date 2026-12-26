@@ -70,16 +70,23 @@ pub fn detect(host: &str, choice: ProviderChoice) -> Option<ProviderKind> {
     }
 }
 
-/// One-row error for the modal: what went wrong and the command that fixes it.
+/// Error for the modal: what went wrong and the command that fixes it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProviderError {
     pub message: String,
+    /// The CLI's own words, when `message` is our summary of them.
+    pub detail: Option<String>,
     pub fix: Option<String>,
 }
 
 impl ProviderError {
     pub fn new(message: impl Into<String>, fix: Option<String>) -> Self {
-        Self { message: message.into(), fix }
+        Self { message: message.into(), detail: None, fix }
+    }
+
+    fn with_detail(mut self, line: String) -> Self {
+        self.detail = Some(line);
+        self
     }
 }
 
@@ -92,41 +99,78 @@ pub(crate) fn cli_error(cli: &str, host: &str, result: Result<Output, RunError>)
         ),
         Err(RunError::Io(e)) => ProviderError::new(e, None),
         Ok(out) => {
+            let line = out.error_line();
             let text = format!("{}\n{}", out.stderr, out.stdout).to_lowercase();
-            let auth = [
-                "auth login",
-                "not logged in",
-                "authentication",
-                "401",
-                "unauthorized",
-                "bad credentials",
-                "no token found",
-            ];
-            let network = [
-                "could not resolve host",
-                "no such host",
-                "dial tcp",
-                "timeout",
-                "timed out",
-                "connection refused",
-                "network is unreachable",
-                "tls handshake",
-            ];
-            if network.iter().any(|n| text.contains(n)) {
+            let has = |needles: &[&str]| needles.iter().any(|n| text.contains(n));
+            let status = http_status(&text);
+            // A status code or GitHub's "could not resolve to a repository" is
+            // the server's answer, so both come before the network phrases:
+            // "504 Gateway Timeout" and a repo named `x-timeout` match those.
+            if status == Some(429) || has(&["rate limit", "too many requests"]) {
                 ProviderError::new(
-                    format!("network error reaching {host}: {}", out.error_line()),
-                    Some("check your connection or VPN, then press r".into()),
+                    format!("{host} rate limit reached"),
+                    Some("wait a few minutes, then retry".into()),
                 )
-            } else if auth.iter().any(|a| text.contains(a)) {
+                .with_detail(line)
+            } else if let Some(code) = status.filter(|s| *s >= 500) {
+                ProviderError::new(
+                    format!("{host} had a server error (HTTP {code})"),
+                    Some("usually temporary, retry in a moment".into()),
+                )
+                .with_detail(line)
+            } else if matches!(status, Some(403 | 404)) || has(&["could not resolve to a repository"]) {
+                ProviderError::new(
+                    format!("no access to this repo on {host}, or it doesn't exist"),
+                    Some(format!("{cli} auth status --hostname {host}")),
+                )
+                .with_detail(line)
+            } else if status.is_none() && has(NETWORK) {
+                ProviderError::new(
+                    format!("network error reaching {host}"),
+                    Some("check your connection or VPN, then retry".into()),
+                )
+                .with_detail(line)
+            } else if status == Some(401) || has(AUTH) {
                 ProviderError::new(
                     format!("{cli} is not authenticated for {host}"),
                     Some(format!("{cli} auth login --hostname {host}")),
                 )
+                .with_detail(line)
             } else {
-                ProviderError::new(format!("{cli}: {}", out.error_line()), None)
+                ProviderError::new(format!("{cli}: {line}"), None)
             }
         }
     }
+}
+
+const NETWORK: &[&str] = &[
+    "could not resolve host",
+    "no such host",
+    "error connecting to",
+    "dial tcp",
+    "timeout",
+    "timed out",
+    "connection refused",
+    "network is unreachable",
+    "tls handshake",
+];
+
+const AUTH: &[&str] =
+    &["auth login", "not logged in", "authentication", "unauthorized", "bad credentials", "no token found"];
+
+/// HTTP error status in lowercased CLI output. `gh` and `glab api` print
+/// `http 404`; other `glab` commands print `404 not found` on its own or
+/// after the URL (`get https://…: 401 {message: …}`).
+pub(crate) fn http_status(text: &str) -> Option<u16> {
+    fn code(s: &str) -> Option<u16> {
+        if s.as_bytes().get(3).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
+        s.get(..3)?.parse().ok().filter(|c| (400..600).contains(c))
+    }
+    text.split("http ").skip(1).find_map(code).or_else(|| {
+        text.lines().flat_map(|l| l.trim().split(": ")).filter(|s| s.get(3..4) == Some(" ")).find_map(code)
+    })
 }
 
 fn install_url(cli: &str) -> &'static str {
@@ -291,9 +335,61 @@ mod tests {
         );
         assert!(e.message.starts_with("network error reaching github.com"));
 
-        let e =
-            cli_error("gh", "github.com", Ok(Output::fail("\nGraphQL: Could not resolve to a Repository\n")));
-        assert_eq!(e.message, "gh: GraphQL: Could not resolve to a Repository");
-        assert_eq!(e.fix, None);
+        let e = cli_error("gh", "github.com", Ok(Output::fail("\nGraphQL: Something odd\n")));
+        assert_eq!(e.message, "gh: GraphQL: Something odd");
+        assert_eq!((e.detail, e.fix), (None, None));
+    }
+
+    /// Output recorded from gh 2.108 and glab 1.128, except the rate limit and
+    /// 5xx rows, which follow the same shapes.
+    #[test]
+    fn cli_errors_name_the_cause_and_keep_the_cli_text() {
+        const RATE: &str = "forge.io rate limit reached";
+        const NET: &str = "network error reaching forge.io";
+        const ACCESS: &str = "no access to this repo on forge.io, or it doesn't exist";
+        let cases = [
+            ("HTTP 403: API rate limit exceeded for user ID 1. (https://api.github.com/graphql)", RATE),
+            ("gh: You have exceeded a secondary rate limit (HTTP 403)", RATE),
+            ("glab: 429 Too Many Requests (HTTP 429)", RATE),
+            (
+                "HTTP 502: Bad Gateway (https://api.github.com/graphql)",
+                "forge.io had a server error (HTTP 502)",
+            ),
+            ("glab: 504 Gateway Timeout (HTTP 504)", "forge.io had a server error (HTTP 504)"),
+            ("GET https://gitlab.com/api/v4/x: 500 {error: boom}", "forge.io had a server error (HTTP 500)"),
+            ("error connecting to nohost.invalid\ncheck your internet connection", NET),
+            ("   ERROR  \n\n  Get \"https://x/api/v4/user\": dial tcp: lookup x: no such host.", NET),
+            (
+                "HTTP 401: Bad credentials (https://api.github.com/graphql)",
+                "gh is not authenticated for forge.io",
+            ),
+            ("glab: 401 Unauthorized (HTTP 401)", "gh is not authenticated for forge.io"),
+            ("GraphQL: Could not resolve to a Repository with the name 'cli/x'. (repository)", ACCESS),
+            ("glab: 404 Project Not Found (HTTP 404)", ACCESS),
+            ("   ERROR  \n\n  404 Not Found.  \n", ACCESS),
+            ("fatal: unable to access 'https://forge.io/a/b/': Could not resolve host: forge.io", NET),
+            // A repo called `timeout` that is missing is still missing.
+            (
+                "GraphQL: Could not resolve to a Repository with the name 'acme/socket-timeout'. (repository)",
+                ACCESS,
+            ),
+            ("GET https://gitlab.com/api/v4/projects/a%2Ftimeout: 404 {message: 404 Not Found}", ACCESS),
+        ];
+        for (text, want) in cases {
+            let e = cli_error("gh", "forge.io", Ok(Output::fail(text)));
+            assert_eq!(e.message, want, "{text}");
+            assert_eq!(e.detail, Some(Output::fail(text).error_line()), "{text}");
+            assert!(e.fix.is_some(), "{text}");
+        }
+    }
+
+    #[test]
+    fn only_error_statuses_count_as_one() {
+        assert_eq!(http_status("graphql: could not resolve to a pullrequest with the number of 401."), None);
+        assert_eq!(http_status("http 4010"), None);
+        assert_eq!(http_status("http 200 then http 503"), Some(503));
+        assert_eq!(http_status("fatal: 日本語"), None);
+        let e = cli_error("gh", "h", Ok(Output::fail("GraphQL: no PullRequest with the number of 401.")));
+        assert_eq!(e.message, "gh: GraphQL: no PullRequest with the number of 401.");
     }
 }
