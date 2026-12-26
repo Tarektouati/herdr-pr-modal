@@ -34,6 +34,17 @@ pub struct Listing {
     /// Login of the authenticated user, used for grouping.
     pub viewer: String,
     pub prs: Vec<Pr>,
+    /// Parts that could not be loaded. A listing with any is not cached.
+    #[serde(skip)]
+    pub warnings: Vec<Warning>,
+}
+
+/// Something missing from a listing that is still worth showing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Warning {
+    /// What is missing, e.g. `CI status`.
+    pub what: &'static str,
+    pub error: ProviderError,
 }
 
 /// Read-only details for the preview view. Each section loads (or fails)
@@ -242,6 +253,7 @@ mod tests {
         Listing {
             viewer: "me".into(),
             prs: vec![pr(1, "alice", false), pr(2, "Me", true), pr(3, "bob", true), pr(4, "me", false)],
+            warnings: vec![],
         }
     }
 

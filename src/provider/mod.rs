@@ -173,6 +173,13 @@ pub(crate) fn http_status(text: &str) -> Option<u16> {
     })
 }
 
+/// The server refused the call or has nothing there, so repeating it cannot
+/// help.
+pub(crate) fn refused(out: &Output) -> bool {
+    let text = format!("{}\n{}", out.stderr, out.stdout).to_lowercase();
+    !out.success && matches!(http_status(&text), Some(403 | 404))
+}
+
 fn install_url(cli: &str) -> &'static str {
     if cli == "glab" { "https://gitlab.com/gitlab-org/cli" } else { "https://cli.github.com" }
 }

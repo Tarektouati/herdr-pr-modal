@@ -5,7 +5,7 @@
 //! the whole frame here is the modal's inner area.
 
 use crate::app::{App, ErrRow, Row, View};
-use crate::model::{Ci, Comments, PrDetails, PrMeta};
+use crate::model::{Ci, Comments, PrDetails, PrMeta, Warning};
 use crate::provider::ProviderError;
 use crate::theme::Palette;
 use ratatui::Frame;
@@ -301,6 +301,35 @@ fn open_banner<'a>(open_error: Option<(u64, &'a ErrRow)>) -> Option<Banner<'a>> 
     open_error.map(|(n, err)| Banner { title: format!("couldn't open #{n}"), err, key: Some("enter") })
 }
 
+/// One yellow row per missing part of the listing. The reason is cut to fit;
+/// rows that would leave fewer than two for the list are dropped.
+fn draw_warnings(buf: &mut Buffer, body: Rect, warnings: &[Warning], can_retry: bool, p: &Palette) -> Rect {
+    let shown = warnings.len().min(usize::from(body.height.saturating_sub(2)));
+    if shown == 0 {
+        return body;
+    }
+    let bold = |fg| Style::default().fg(fg).bg(p.panel_bg).add_modifier(Modifier::BOLD);
+    let text = Style::default().fg(p.text).bg(p.panel_bg);
+    let hint = if can_retry { "  [ r retry ]" } else { "" };
+    let mut y = body.y;
+    for w in &warnings[..shown] {
+        let what = format!("couldn't load {}", w.what);
+        let room = usize::from(body.width).saturating_sub(3 + what.width() + hint.width());
+        let line = Line::from(vec![
+            Span::styled(" ⚠ ", bold(p.yellow)),
+            Span::styled(what, bold(p.yellow)),
+            Span::styled(truncate(&format!(": {}", w.error.message), room), text),
+            Span::styled(hint, bold(p.accent)),
+        ]);
+        buf.set_line(body.x, y, &line, body.width);
+        y += 1;
+    }
+    if body.bottom() - y > 2 {
+        y += 1;
+    }
+    Rect::new(body.x, y, body.width, body.bottom() - y)
+}
+
 fn draw_scrollbar(buf: &mut Buffer, area: Rect, total: usize, viewport: usize, scroll: usize, p: &Palette) {
     let track = Rect::new(area.right() - 1, area.y, 1, area.height);
     let (top, len) = thumb(total, viewport, scroll);
@@ -370,6 +399,8 @@ fn draw_body(buf: &mut Buffer, body: Rect, app: &mut App, p: &Palette) {
     });
     let banners: Vec<Banner> = refresh.into_iter().chain(open_banner(tab.open_error())).collect();
     let area = draw_banners(buf, body, &banners, p);
+    let warnings = tab.listing.as_ref().map_or(&[][..], |l| &l.warnings);
+    let area = draw_warnings(buf, area, warnings, !tab.filtering && !tab.loading, p);
     if area.height == 0 {
         return;
     }
@@ -1187,7 +1218,10 @@ mod tests {
     fn loaded_tab(label: &str, repo: &str) -> crate::app::Tab {
         let mut t = crate::app::Tab::new(label, std::path::PathBuf::from("/r"));
         t.repo_label = Some(repo.into());
-        t.set_listing(crate::model::Listing { viewer: "me".into(), prs: Vec::new() }, Some(5));
+        t.set_listing(
+            crate::model::Listing { viewer: "me".into(), prs: Vec::new(), warnings: vec![] },
+            Some(5),
+        );
         t
     }
 
@@ -1238,7 +1272,7 @@ mod tests {
             url: String::new(),
         };
         let mut tab = loaded_tab("web", "acme/web");
-        tab.set_listing(crate::model::Listing { viewer: "me".into(), prs: vec![pr] }, None);
+        tab.set_listing(crate::model::Listing { viewer: "me".into(), prs: vec![pr], warnings: vec![] }, None);
         let mut app = App::new();
         app.set_tabs(vec![tab], 0);
         app
@@ -1478,7 +1512,10 @@ mod tests {
             url: String::new(),
         };
         let mut tab = loaded_tab("web", "acme/web");
-        tab.set_listing(crate::model::Listing { viewer: "me".into(), prs: vec![pr(1), pr(2)] }, None);
+        tab.set_listing(
+            crate::model::Listing { viewer: "me".into(), prs: vec![pr(1), pr(2)], warnings: vec![] },
+            None,
+        );
         let mut app = App::new();
         app.set_tabs(vec![tab], 0);
         app
@@ -1520,6 +1557,28 @@ mod tests {
         assert!(has(&rows, "couldn't open #1") && !has(&rows, "couldn't refresh"), "{rows:#?}");
         app.tab_mut().view = View::Detail { number: 2, scroll: 0 };
         assert!(!has(&render_size(&mut app, 80, 20), "couldn't open"));
+    }
+
+    #[test]
+    fn a_partial_listing_warns_above_the_list() {
+        let mut app = app_with_prs();
+        let error = ProviderError::new("gitlab.com had a server error (HTTP 500)", None);
+        app.tab_mut().listing.as_mut().unwrap().warnings = vec![Warning { what: "CI status", error }];
+        let rows = render_size(&mut app, 100, 14);
+        assert_eq!(
+            rows[3].trim_end(),
+            " ⚠ couldn't load CI status: gitlab.com had a server error (HTTP 500)  [ r retry ]"
+        );
+        assert_eq!((rows[4].trim_end(), rows[5].trim_end()), ("", " others"));
+        let rows = render_size(&mut app, 50, 14);
+        assert!(rows[3].contains("CI status: ") && rows[3].contains("…  [ r retry ]"), "{}", rows[3]);
+        app.tab_mut().loading = true;
+        assert!(!has(&render_size(&mut app, 100, 14), "[ r retry ]"), "already refreshing");
+        for h in 6..10 {
+            app.on_listing(0, Err(ErrRow::new("boom", None)));
+            let rows = render_size(&mut app, 60, h);
+            assert!(h < 8 || has(&rows, "title 1"), "height {h}: {rows:#?}");
+        }
     }
 
     #[test]

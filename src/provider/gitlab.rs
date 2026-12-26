@@ -4,10 +4,10 @@
 //! not carry pipeline status. One `pipelines` call per listing fills the CI
 //! marker by matching each MR head `sha`.
 
-use super::{FetchPlan, Provider, ProviderError, ProviderKind, RepoRef, cli_error, plan_for};
+use super::{FetchPlan, Provider, ProviderError, ProviderKind, RepoRef, cli_error, plan_for, refused};
 use crate::cmd::Runner;
 use crate::model::{
-    Check, Checks, Ci, Comment, Comments, Listing, Pr, PrDetails, PrMeta, Reviewer, latest_comments,
+    Check, Checks, Ci, Comment, Comments, Listing, Pr, PrDetails, PrMeta, Reviewer, Warning, latest_comments,
     sort_checks,
 };
 use serde::Deserialize;
@@ -130,14 +130,14 @@ fn pipeline_ci(status: &str) -> Ci {
 
 /// Latest pipeline status per sha. The API lists newest first, so the first
 /// entry for a sha wins.
-pub fn parse_pipelines(json: &str) -> HashMap<String, Ci> {
+pub fn parse_pipelines(json: &str) -> Result<HashMap<String, Ci>, String> {
+    let list: Vec<GlPipeline> =
+        serde_json::from_str(json).map_err(|e| format!("unexpected glab output: {e}"))?;
     let mut out = HashMap::new();
-    if let Ok(list) = serde_json::from_str::<Vec<GlPipeline>>(json) {
-        for p in list {
-            out.entry(p.sha).or_insert_with(|| pipeline_ci(&p.status));
-        }
+    for p in list {
+        out.entry(p.sha).or_insert_with(|| pipeline_ci(&p.status));
     }
-    out
+    Ok(out)
 }
 
 pub fn parse_mr_list(json: &str, viewer: &str, ci_by_sha: &HashMap<String, Ci>) -> Result<Vec<Pr>, String> {
@@ -285,10 +285,20 @@ impl Provider for GitLab<'_> {
             }
             other => return Err(cli_error("glab", &repo.host, other)),
         };
-        // CI markers are optional; a failed pipelines call just hides them.
-        let ci = pipes.ok().filter(|o| o.success).map(|o| parse_pipelines(&o.stdout)).unwrap_or_default();
+        // CI markers are optional, so a failed pipelines call only warns. A
+        // refused one stays silent: CI may be disabled for the project.
+        let ci = match pipes {
+            Ok(out) if out.success => parsed(parse_pipelines(&out.stdout)),
+            Ok(out) if refused(&out) => Ok(HashMap::new()),
+            other => Err(cli_error("glab", &repo.host, other)),
+        };
+        let mut warnings = Vec::new();
+        let ci = ci.unwrap_or_else(|error| {
+            warnings.push(Warning { what: "CI status", error });
+            HashMap::new()
+        });
         let prs = parse_mr_list(&list.stdout, &viewer, &ci).map_err(|e| ProviderError::new(e, None))?;
-        Ok(Listing { viewer, prs })
+        Ok(Listing { viewer, prs, warnings })
     }
 
     fn fetch_head(&self, pr: &Pr, remote: &str) -> FetchPlan {
@@ -316,7 +326,11 @@ impl Provider for GitLab<'_> {
             let view = s.spawn(|| run(&["mr", "view", &iid, "-R", &url, "-F", "json"]));
             let notes = s.spawn(|| run(&["api", "--hostname", host, &notes_route]));
             let checks = s.spawn(|| {
-                let pipes = section(run(&["api", "--hostname", host, &pipes_route]))?;
+                let pipes = run(&["api", "--hostname", host, &pipes_route]);
+                if pipes.as_ref().is_ok_and(refused) {
+                    return Ok(Checks::default()); // CI may be disabled
+                }
+                let pipes = section(pipes)?;
                 let Some((pid, project_id)) = parsed(latest_pipeline(&pipes))? else {
                     return Ok(Checks::default());
                 };
@@ -377,7 +391,8 @@ mod tests {
 
     #[test]
     fn newest_pipeline_per_sha_wins() {
-        let ci = parse_pipelines(r#"[{"sha":"a","status":"running"},{"sha":"a","status":"failed"}]"#);
+        let ci =
+            parse_pipelines(r#"[{"sha":"a","status":"running"},{"sha":"a","status":"failed"}]"#).unwrap();
         assert_eq!(ci["a"], Ci::Pending);
     }
 }
