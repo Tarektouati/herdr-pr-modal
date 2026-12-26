@@ -117,8 +117,18 @@ Paste it into `~/.config/herdr/config.toml` and run `herdr server reload-config`
 | `enter` | open the PR's worktree workspace |
 | `tab` / `shift-tab` | next / previous repo tab (wraps) |
 | `1`–`9` | jump to a repo tab (not while filtering) |
-| `r` | refresh the current tab (bypasses the cache) |
+| `r` | refresh the current tab (bypasses the cache), or retry after an error |
 | `esc` | clear the filter first, then close |
+
+When something fails, the popup says what, why and which key retries it:
+
+| what failed | retry |
+|---|---|
+| the popup could not start | `r` / `enter` (rereads `config.toml`) |
+| the list could not load | `r` / `enter` |
+| a refresh, or part of the list (`⚠`) | `r` |
+| a preview, or a section of it | `r`, or reopen the preview |
+| opening a PR | `enter` on that PR |
 
 In the preview:
 
@@ -129,7 +139,7 @@ In the preview:
 | `g` / `G` | top / bottom |
 | `[` / `]` | previous / next PR in the (filtered) list |
 | `enter` | open the PR's worktree workspace |
-| `r` | refetch the preview |
+| `r` | refetch the preview, or retry after an error |
 | `esc` / `←` / `h` | back to the list, selection and filter kept |
 
 The preview shows meta (author, head → base, draft, review decision and
@@ -160,7 +170,8 @@ the number of files changed is shown there.
 
 The plugin never runs a destructive git command, and never modifies or
 removes an existing worktree. If the fetch or the checkout fails, the git
-error is shown in the modal and nothing else happens.
+error is shown on that PR until you press `enter` on it again, and nothing else
+happens.
 
 ## Repo tabs
 
@@ -173,8 +184,9 @@ workspace has it); from a pane outside any repo, the first tab is.
 Each tab is loaded the first time you visit it (cache first, like a single
 repo) and keeps its own filter, selection, scroll and preview while you switch.
 `r` refreshes only the current tab. A repo that cannot be listed (no remote,
-unknown forge, CLI not logged in) shows its error in its own tab; the others
-keep working. Enter on a PR in any tab opens that repo's worktree workspace.
+unknown forge, CLI not logged in) shows its error in its own tab, where `r` or
+`enter` retries it (rereading the config if its remote was the problem); the
+others keep working. Enter on a PR in any tab opens that repo's worktree workspace.
 
 If there is only one repo to show (Herdr has one repo open and the pane is in
 it or in no repo, or `herdr workspace list` fails), there is no tab bar.
@@ -204,8 +216,18 @@ the terminal's light/dark state.
 
 ## Troubleshooting
 
-- **"gh is not installed" / "not logged in"**: the modal shows the exact command to
+- **"gh is not installed" / "not authenticated"**: the modal shows the exact command to
   fix it (install the CLI, or `gh auth login` / `glab auth login` for that host).
+- **"rate limit reached"**: the forge is refusing more API calls for now. Wait a
+  few minutes, then retry.
+- **"had a server error (HTTP 5xx)"**: the problem is on the forge's side and is
+  usually temporary. Retry in a moment.
+- **"no access to this repo … or it doesn't exist"**: check the remote URL, and
+  which account the CLI uses (`gh auth status` / `glab auth status`).
+- **`⚠ couldn't load CI status` / `team review requests`**: the list is complete
+  except for that part, so CI markers or the "review requested" group may be
+  missing. `r` retries. GitLab projects that refuse the pipelines call (403/404,
+  e.g. CI disabled) show no CI markers and no warning.
 - **Wrong or no forge detected on a self-hosted instance**: set
   `provider = "github"` or `"gitlab"` in the config.
 - **Install fails with "download failed" / "cargo is not installed"**: the
