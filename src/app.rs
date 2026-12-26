@@ -451,13 +451,15 @@ impl Tab {
     fn show_detail(&mut self, i: usize) -> Action {
         let Some(number) = self.listing.as_ref().map(|l| l.prs[i].number) else { return Action::None };
         self.view = View::Detail { number, scroll: 0 };
-        if self.details.contains_key(&number) || !self.details_loading.insert(number) {
+        let loaded = self.details.get(&number).is_some_and(|d| !d.has_error());
+        if loaded || !self.details_loading.insert(number) {
             return Action::None;
         }
         Action::Preview(i)
     }
 
-    /// Store fetched details; reopening this PR's preview reuses them.
+    /// Store fetched details; reopening this PR's preview reuses them
+    /// unless a section failed.
     pub fn set_detail(&mut self, number: u64, details: PrDetails) {
         self.details_loading.remove(&number);
         self.details.insert(number, details);
@@ -638,7 +640,15 @@ mod tests {
     // --- Detail view -------------------------------------------------------
 
     fn details() -> PrDetails {
-        PrDetails::failed(crate::provider::ProviderError::new("boom", None))
+        PrDetails {
+            meta: Ok(Default::default()),
+            checks: Ok(Default::default()),
+            comments: Ok(Default::default()),
+        }
+    }
+
+    fn boom() -> crate::provider::ProviderError {
+        crate::provider::ProviderError::new("boom", None)
     }
 
     fn number_shown(a: &App) -> Option<u64> {
@@ -660,6 +670,26 @@ mod tests {
             a.handle_key(key(KeyCode::Esc), 10);
             assert_eq!(a.handle_key(key(code), 10), Action::None);
             assert!(a.tab().details.contains_key(&2) && a.tab().details_loading.is_empty());
+        }
+    }
+
+    #[test]
+    fn reopening_a_failed_preview_refetches_it() {
+        let partial = PrDetails { comments: Err(boom()), ..details() };
+        for failed in [PrDetails::failed(boom()), partial] {
+            let mut a = app();
+            a.handle_key(key(KeyCode::Char('p')), 10); // #2
+            a.tab_mut().set_detail(2, failed.clone());
+            a.handle_key(key(KeyCode::Esc), 10);
+            assert_eq!(a.handle_key(key(KeyCode::Char('p')), 10), Action::Preview(1));
+            assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::None, "one fetch at a time");
+            a.tab_mut().set_detail(2, failed);
+            // Stepping away and back counts as reopening.
+            a.handle_key(key(KeyCode::Char(']')), 10);
+            assert_eq!(a.handle_key(key(KeyCode::Char('[')), 10), Action::Preview(1));
+            a.tab_mut().set_detail(2, details());
+            a.handle_key(key(KeyCode::Char(']')), 10);
+            assert_eq!(a.handle_key(key(KeyCode::Char('[')), 10), Action::None, "loaded at last");
         }
     }
 
@@ -714,7 +744,7 @@ mod tests {
         let mut a = app();
         a.handle_key(key(KeyCode::Char('p')), 10);
         assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::None, "already fetching");
-        a.tab_mut().set_detail(2, details()); // every section failed
+        a.tab_mut().set_detail(2, PrDetails::failed(boom()));
         assert_eq!(a.handle_key(key(KeyCode::Enter), 10), Action::Open(1));
         assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::RefreshDetail(1));
         assert_eq!(a.handle_key(key(KeyCode::Char('r')), 10), Action::None);

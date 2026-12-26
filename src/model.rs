@@ -52,6 +52,11 @@ impl PrDetails {
     pub fn failed(e: ProviderError) -> Self {
         Self { meta: Err(e.clone()), checks: Err(e.clone()), comments: Err(e) }
     }
+
+    /// Some section failed, so fetching again may show more.
+    pub fn has_error(&self) -> bool {
+        self.meta.is_err() || self.checks.is_err() || self.comments.is_err()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

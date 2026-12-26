@@ -590,10 +590,10 @@ fn draw_detail(frame: &mut Frame, app: &mut App, p: &Palette) {
         draw_centered(frame.buffer_mut(), body, &format!("{} loading #{number}…", spinner(app)), s);
     } else if body.height > 0 {
         let viewport = usize::from(body.height);
-        let mut lines = detail_lines(details, usize::from(body.width), p);
+        let mut lines = detail_lines(number, details, loading, usize::from(body.width), p);
         let needs_bar = lines.len() > viewport;
         if needs_bar {
-            lines = detail_lines(details, usize::from(body.width - 1), p);
+            lines = detail_lines(number, details, loading, usize::from(body.width - 1), p);
         }
         let text_w = if needs_bar { body.width - 1 } else { body.width };
         let scroll = scroll.min(lines.len().saturating_sub(viewport));
@@ -628,7 +628,13 @@ fn check_symbol(ci: Ci, p: &Palette) -> (&'static str, ratatui::style::Color) {
 /// checks and comments. A section that failed shows its error; an error
 /// with the meta one's cause (one failed call, or several failing for the
 /// same reason in different words) is shown once.
-pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> Vec<Line<'static>> {
+pub fn detail_lines(
+    number: u64,
+    details: Option<&PrDetails>,
+    loading: bool,
+    width: usize,
+    p: &Palette,
+) -> Vec<Line<'static>> {
     let bg = p.panel_bg;
     let st = |fg| Style::default().fg(fg).bg(bg);
     let Some(d) = details else {
@@ -642,7 +648,21 @@ pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> V
     let header = |text: String| {
         Line::from(Span::styled(format!(" {text}"), st(p.accent).add_modifier(Modifier::BOLD)))
     };
-    let err = |e: &ProviderError| err_line(&e.clone().into(), p);
+    // Every failed section is refetched by the same key, so only the first
+    // one names it, and not while that fetch is running.
+    let mut hint = !loading;
+    let mut push_err = |what: &str, e: &ProviderError, out: &mut Vec<Line<'static>>| {
+        let bold = |fg| st(fg).add_modifier(Modifier::BOLD);
+        let mut title = vec![
+            Span::styled(" ✗ ", bold(p.red)),
+            Span::styled(format!("couldn't load {what}"), bold(p.text)),
+        ];
+        if std::mem::take(&mut hint) {
+            title.push(Span::styled("  [ r retry ]", bold(p.accent)));
+        }
+        out.extend(wrap_line(Line::from(title), width, 3));
+        out.extend(reason_lines(&e.clone().into(), width, p));
+    };
     let meta_err = d.meta.as_ref().err();
     let dup = |e: &ProviderError| meta_err.is_some_and(|m| (&m.message, &m.fix) == (&e.message, &e.fix));
 
@@ -653,7 +673,7 @@ pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> V
                 push(line, META_KEY_W, &mut out);
             }
         }
-        Err(e) => push(err(e), 3, &mut out),
+        Err(e) => push_err(&format!("#{number}"), e, &mut out),
     }
 
     // Description.
@@ -682,7 +702,7 @@ pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> V
         Err(e) => {
             out.push(Line::default());
             push_raw(header("checks".into()), &mut out);
-            push(err(e), 3, &mut out);
+            push_err("checks", e, &mut out);
         }
         Ok(checks) => {
             out.push(Line::default());
@@ -711,7 +731,7 @@ pub fn detail_lines(details: Option<&PrDetails>, width: usize, p: &Palette) -> V
         Err(e) => {
             out.push(Line::default());
             push_raw(header("comments".into()), &mut out);
-            push(err(e), 3, &mut out);
+            push_err("comments", e, &mut out);
         }
         Ok(c) => {
             out.push(Line::default());
@@ -1318,6 +1338,17 @@ mod tests {
     }
 
     #[test]
+    fn retrying_a_failed_preview_swaps_the_retry_key_for_the_spinner() {
+        let mut app = app_loading_preview(5);
+        app.tab_mut().details.insert(42, failed_details());
+        let rows = render(&mut app, 60);
+        assert!(spins(&rows) && !rows.iter().any(|r| r.contains("[ r retry ]")), "{rows:#?}");
+        app.on_detail(0, 42, failed_details());
+        let rows = render(&mut app, 60);
+        assert!(!spins(&rows) && rows.iter().any(|r| r.contains("[ r retry ]")), "{rows:#?}");
+    }
+
+    #[test]
     fn spinner_cycles_through_its_frames() {
         let mut app = App::new();
         let mut frame = |n| {
@@ -1653,7 +1684,7 @@ mod tests {
                 more_unknown: false,
             }),
         };
-        let lines = detail_lines(Some(&d), 60, &p);
+        let lines = detail_lines(7, Some(&d), false, 60, &p);
         let t = texts(&lines);
         for want in [
             " author   alice · feat/x → main · draft",
@@ -1674,7 +1705,7 @@ mod tests {
         }
         assert!(!t.iter().any(|l| l.contains("template")));
         for narrow in [24, 12] {
-            let lines = detail_lines(Some(&d), narrow, &p);
+            let lines = detail_lines(7, Some(&d), false, narrow, &p);
             assert!(lines.iter().all(|l| l.width() <= narrow), "{:#?}", texts(&lines));
         }
 
@@ -1683,7 +1714,7 @@ mod tests {
         if let Ok(c) = &mut d.checks {
             c.more_unknown = true;
         }
-        let t = texts(&detail_lines(Some(&d), 60, &p));
+        let t = texts(&detail_lines(7, Some(&d), false, 60, &p));
         assert!(t.iter().any(|l| l == " checks (1+)"), "{t:#?}");
     }
 
@@ -1691,9 +1722,12 @@ mod tests {
     fn detail_errors_render_inline_and_once() {
         let p = Palette::catppuccin();
         let e = ProviderError::new("gh is not installed", Some("brew install gh".into()));
-        let t = texts(&detail_lines(Some(&PrDetails::failed(e)), 80, &p));
+        let t = texts(&detail_lines(7, Some(&PrDetails::failed(e)), false, 80, &p));
         assert_eq!(t.iter().filter(|l| l.contains("gh is not installed")).count(), 1, "{t:#?}");
-        assert!(t[0].contains("fix: brew install gh"));
+        assert_eq!(
+            t,
+            [" ✗ couldn't load #7  [ r retry ]", "   gh is not installed", "   fix: brew install gh"]
+        );
 
         // Same cause, worded differently by each call.
         let unauth = |detail: &str| ProviderError {
@@ -1706,7 +1740,7 @@ mod tests {
             checks: Err(unauth("glab: 401 Unauthorized (HTTP 401)")),
             comments: Err(unauth("glab: 401 Unauthorized (HTTP 401)")),
         };
-        let t = texts(&detail_lines(Some(&d), 80, &p));
+        let t = texts(&detail_lines(7, Some(&d), false, 80, &p));
         assert_eq!(t.iter().filter(|l| l.contains("not authenticated")).count(), 1, "{t:#?}");
 
         // Partial: meta loaded, comments failed.
@@ -1715,9 +1749,26 @@ mod tests {
             checks: Ok(Checks::default()),
             comments: Err(ProviderError::new("glab is not authenticated for gitlab.com", None)),
         };
-        let t = texts(&detail_lines(Some(&d), 80, &p));
+        let t = texts(&detail_lines(7, Some(&d), false, 80, &p));
         let at = t.iter().position(|l| l == " comments").expect("comments header");
-        assert!(t[at + 1].contains("glab is not authenticated"), "{t:#?}");
+        assert_eq!(t[at + 1], " ✗ couldn't load comments  [ r retry ]");
+        assert!(t[at + 2].contains("glab is not authenticated"), "{t:#?}");
         assert!(t.iter().any(|l| l == " no checks reported"));
+    }
+
+    #[test]
+    fn the_preview_retry_key_shows_once_and_not_while_fetching() {
+        let p = Palette::catppuccin();
+        let d = PrDetails {
+            meta: Ok(meta()),
+            checks: Err(ProviderError::new("boom", None)),
+            comments: Err(ProviderError::new("bang", None)),
+        };
+        let hints = |loading| {
+            let t = texts(&detail_lines(7, Some(&d), loading, 80, &p));
+            assert!(t.iter().any(|l| l == "   boom") && t.iter().any(|l| l == "   bang"), "{t:#?}");
+            t.iter().filter(|l| l.contains("[ r retry ]")).count()
+        };
+        assert_eq!((hints(false), hints(true)), (1, 0));
     }
 }
