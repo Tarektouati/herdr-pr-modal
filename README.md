@@ -267,9 +267,17 @@ The `release` workflow builds the four binaries, attaches them with checksums
 to a draft release, and publishes it once all are attached. `herdr/install.sh`
 downloads from the release named after the manifest version.
 
+The release also generates `THIRD-PARTY-LICENSES` from `about.toml` and
+`about.hbs`. Dependency updates are picked up, but the notices for the Rust
+runtime, musl, LLVM, Zig and Herdr's palettes are fixed text in `about.hbs`:
+before a release, check that they still match the versions it builds with.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
+
+Release archives also hold `THIRD-PARTY-LICENSES`, the notices of the code in
+the binary.
 
 ## Acknowledgements
 

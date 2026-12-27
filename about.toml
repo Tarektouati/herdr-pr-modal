@@ -1,0 +1,14 @@
+# cargo-about config: the licences a crate in the release binaries may use.
+# CI and the release fail on any other. Read a new licence before adding it:
+# copyleft ones (GPL, LGPL, MPL...) ask for more than a notice, and Apache-2.0
+# can require shipping a crate's NOTICE file too.
+accepted = ["MIT", "Zlib", "BSL-1.0", "Unicode-3.0"]
+# The targets built by .github/workflows/release.yml.
+targets = [
+    "aarch64-apple-darwin",
+    "x86_64-apple-darwin",
+    "aarch64-unknown-linux-musl",
+    "x86_64-unknown-linux-musl",
+]
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
