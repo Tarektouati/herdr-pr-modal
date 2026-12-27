@@ -6,8 +6,10 @@ name: release
 on:
   push:
     tags: ["[0-9]+.[0-9]+.[0-9]+"]
-  # Rerun for an existing tag (a missed tag-push event, a release created by
-  # hand): `gh workflow run release.yml -f tag=0.1.1`.
+  # Rerun for an existing tag (e.g. a missed tag-push event):
+  # `gh workflow run release.yml -f tag=0.1.1`. If the tag already has a
+  # release, it is deleted and recreated: its notes are lost, and installs find
+  # no prebuilt binary until it is published again.
   workflow_dispatch:
     inputs:
       tag:
@@ -23,7 +25,7 @@ permissions:
 jobs:
   # A tag push creates no Release on its own; create it as a draft so it is
   # only published once every binary is attached. An existing release (e.g.
-  # one created by hand) is left as is and the binaries are added to it.
+  # one created by hand) is deleted first, along with its notes and binaries.
   create-release:
     runs-on: ubuntu-latest
     steps:
