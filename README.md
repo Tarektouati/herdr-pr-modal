@@ -277,7 +277,7 @@ before a release, check that they still match the versions it builds with.
 MIT. See [LICENSE](LICENSE).
 
 Release archives also hold `THIRD-PARTY-LICENSES`, the notices of the code in
-the binary.
+the binary. Installing a prebuilt binary puts that file next to it in `bin/`.
 
 ## Acknowledgements
 
