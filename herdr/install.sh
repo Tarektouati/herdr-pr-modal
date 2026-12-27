@@ -86,4 +86,9 @@ fi
 mkdir -p "$BIN_DIR"
 tar -xzf "$tmp/$archive" -C "$tmp"
 install -m 0755 "$tmp/$NAME" "$BIN_DIR/$NAME"
+# Notices for the code linked into the prebuilt binary. Archives up to 0.4.0
+# don't have them.
+if [ -f "$tmp/THIRD-PARTY-LICENSES" ]; then
+  install -m 0644 "$tmp/THIRD-PARTY-LICENSES" "$BIN_DIR/THIRD-PARTY-LICENSES"
+fi
 log "installed $BIN_DIR/$NAME"
