@@ -49,7 +49,7 @@ the tab bar is replaced by `open PRs · owner/repo`.
 
 ## Requirements
 
-- Herdr ≥ 0.9.0, macOS or Linux.
+- Herdr ≥ 0.9.0, on macOS 11 or later (arm64 and Intel) or Linux.
 - `git` and `curl`.
 - GitHub: [`gh`](https://cli.github.com), logged in for the repo's host
   (`gh auth login --hostname <host>`).

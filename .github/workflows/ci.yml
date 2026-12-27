@@ -17,3 +17,55 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
       - run: shellcheck herdr/install.sh
+
+  # Linux can't run the macOS binaries, so build them as release.yml does (keep
+  # the build settings in sync) and check what can be read from the file. The
+  # archives are kept as artifacts to try on a real Mac.
+  macos-binaries:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: taiki-e/upload-rust-binary-action@v1
+        id: build
+        with:
+          bin: herdr-pr-modal
+          target: ${{ matrix.target }}
+          archive: $bin-$target
+          checksum: sha256
+          build-tool: cargo-zigbuild
+          dry-run: true
+          dry-run-intended: true
+      - run: rustup component add llvm-tools
+      - name: Minimum macOS version and signature
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          host="$(rustc -vV | sed -n 's/^host: //p')"
+          objdump="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objdump"
+          headers="$("$objdump" --macho --private-headers "target/$TARGET/release/herdr-pr-modal")"
+          minos="$(awk '$1 == "minos" { print $2 }' <<<"$headers")"
+          echo "minos: $minos"
+          if [ "$minos" != "$MACOSX_DEPLOYMENT_TARGET" ]; then
+            echo "minimum macOS is '$minos', expected $MACOSX_DEPLOYMENT_TARGET" >&2
+            exit 1
+          fi
+          # Apple Silicon refuses to run unsigned binaries; Intel doesn't.
+          if [ "$TARGET" = aarch64-apple-darwin ] && ! grep -q LC_CODE_SIGNATURE <<<"$headers"; then
+            echo "binary is not signed" >&2
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.build.outputs.archive }}
+          path: |
+            ${{ steps.build.outputs.tar }}
+            ${{ steps.build.outputs.sha256 }}
+          if-no-files-found: error
+          retention-days: 7
