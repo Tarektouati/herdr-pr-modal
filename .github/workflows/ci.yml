@@ -32,16 +32,39 @@ jobs:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v7
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about@0.9.3
+      - name: Third-party notices
+        run: |
+          cargo about generate --locked --fail about.hbs -o THIRD-PARTY-LICENSES
+          # about.hbs prints this for a crate that ships no licence file: its
+          # generic text would name no copyright holder.
+          if grep -B30 'NO LICENCE FILE FOUND' THIRD-PARTY-LICENSES; then
+            echo "add a clarification to about.toml for the crates above" >&2
+            exit 1
+          fi
       - uses: taiki-e/upload-rust-binary-action@v1
         id: build
         with:
           bin: herdr-pr-modal
           target: ${{ matrix.target }}
           archive: $bin-$target
+          include: LICENSE,THIRD-PARTY-LICENSES
           checksum: sha256
           build-tool: cargo-zigbuild
           dry-run: true
           dry-run-intended: true
+      - name: Archive contents
+        env:
+          ARCHIVE: ${{ steps.build.outputs.tar }}
+        run: |
+          expected="$(printf '%s\n' LICENSE THIRD-PARTY-LICENSES herdr-pr-modal)"
+          actual="$(tar -tzf "$ARCHIVE" | LC_ALL=C sort)"
+          if [ "$actual" != "$expected" ]; then
+            printf 'unexpected files in %s:\n%s\n' "$ARCHIVE" "$actual" >&2
+            exit 1
+          fi
       - run: rustup component add llvm-tools
       - name: Minimum macOS version and signature
         env:
